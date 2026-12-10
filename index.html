@@ -1429,6 +1429,7 @@ function build() {
   const builtMSnake = createSnakeMesh();
   medianSnakeMesh = builtMSnake.group;
   medianSnakeSegs = builtMSnake.segs;
+  applyBoardClip(medianSnakeMesh);
   scene.add(medianSnakeMesh);
 
   const builtLSnake = createSnakeMesh();
@@ -1581,7 +1582,8 @@ function checkHomeLanding() {
     return killFrog('gator');
   }
 
-  // Safe home landing!
+  // Safe home landing! Award final forward-hop +10 (1981 authentic) plus +50 home & timer bonus
+  if (maxRowReached < 12) { maxRowReached = 12; addScore(10); }
   homesFilled[hitBay] = true;
   homeFrogMeshes[hitBay].visible = true;
   homePadRings[hitBay].material.color.set(PALETTE.green);
@@ -1709,6 +1711,8 @@ function updateBonusAndPredators(dt) {
           homeGatorState.active = true;
           homeGatorState.timer = 4.4;
           homeGatorState.phase = 'peek';
+          homeGatorMesh.position.set(BAY_X[homeGatorState.bay], 0.04, -6.65);
+          homeGatorJaw.rotation.x = -0.05;
           homeGatorMesh.visible = true;
         }
       }
@@ -1937,11 +1941,6 @@ function update(dt) {
         addScore(10);
       }
       if (frogRow === 12) return checkHomeLanding();
-      if (queuedDir) {
-        const next = queuedDir;
-        queuedDir = null;
-        tryStartHop(next);
-      }
     } else {
       frogX = THREE.MathUtils.lerp(hopStartX, hopEndX, hopT);
     }
@@ -2030,6 +2029,13 @@ function update(dt) {
       const reach = otter.phase === 'popup' ? 0.92 : 0.68;
       if (Math.abs(frogX - otter.x) < reach) return killFrog('otter');
     }
+  }
+
+  // Only consume a buffered hop after the landing tile has passed all road/water/hazard checks
+  if (!hopping && queuedDir) {
+    const next = queuedDir;
+    queuedDir = null;
+    tryStartHop(next);
   }
 }
 
