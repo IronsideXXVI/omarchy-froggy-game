@@ -925,23 +925,25 @@ function createOtterMesh() {
   const body = new THREE.Group();
   g.add(body);
 
+  const coatColor = mix(PALETTE.magenta, PALETTE.accent, 0.25);
   const coatMat = new THREE.MeshStandardMaterial({
-    color: DARK ? mix(PALETTE.background, PALETTE.foreground, 0.24) : mix(PALETTE.foreground, PALETTE.orange, 0.28),
-    emissive: PALETTE.accent,
-    emissiveIntensity: DARK ? 0.08 : 0.02,
-    roughness: 0.42,
+    color: coatColor,
+    emissive: coatColor,
+    emissiveIntensity: DARK ? 0.2 : 0.05,
+    roughness: 0.36,
   });
+  const bellyColor = mix(PALETTE.foreground, PALETTE.cyan, 0.35);
   const bellyMat = new THREE.MeshStandardMaterial({
-    color: mix(PALETTE.foreground, PALETTE.yellow, 0.35),
-    emissive: PALETTE.yellow,
-    emissiveIntensity: DARK ? 0.24 : 0.04,
-    roughness: 0.4,
+    color: bellyColor,
+    emissive: PALETTE.cyan,
+    emissiveIntensity: DARK ? 0.22 : 0.04,
+    roughness: 0.38,
   });
   const darkMat = new THREE.MeshStandardMaterial({
-    color: DARK ? mix(PALETTE.background, '#000000', 0.4) : '#181820',
+    color: DARK ? PALETTE.background : PALETTE.foreground,
     roughness: 0.25,
   });
-  const eyeMat = neonMat(PALETTE.yellow, 0.7, 0.15);
+  const eyeMat = neonMat(PALETTE.yellow, 0.65, 0.15);
   const whiskerMat = new THREE.MeshBasicMaterial({ color: PALETTE.foreground });
 
   // Sleek arched torso & pale chest bib
