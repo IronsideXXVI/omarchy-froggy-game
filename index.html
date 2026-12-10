@@ -401,7 +401,7 @@ let splatMesh, splashRingMesh;
 let homeFrogMeshes = [], homePadRings = [];
 let flyMesh, flyWings = [], homeGatorMesh, homeGatorJaw;
 let medianSnakeMesh, medianSnakeSegs = [], logSnakeMesh, logSnakeSegs = [];
-let otterMesh, otterRipple;
+let otterMesh, otterBodyGroup, otterTail, otterPaws = [], otterRipple, otterFoam;
 let ladyFrogMesh, ladyBodyGroup;
 let laneEntitiesGroup;
 
@@ -919,27 +919,108 @@ function createSnakeMesh() {
   return { group: g, segs, tongue };
 }
 
-// Sculpted 3D Otter Builder
+// Sculpted 3D Otter Builder (high-contrast sleek coat, pale muzzle/chest, ears, whiskers, wagging tail & foam wake)
 function createOtterMesh() {
   const g = new THREE.Group();
-  const furMat = new THREE.MeshStandardMaterial({ color: mix(PALETTE.orange, PALETTE.red, 0.45), emissive: PALETTE.red, emissiveIntensity: DARK ? 0.4 : 0.08, roughness: 0.5 });
-  const eyeMat = neonMat(PALETTE.yellow, 1.1);
-  const head = new THREE.Mesh(new THREE.SphereGeometry(0.22, 10, 10), furMat);
-  head.scale.set(1.15, 0.85, 0.95);
-  head.position.set(0.18, 0.14, 0);
-  const back = new THREE.Mesh(new THREE.SphereGeometry(0.24, 10, 10), furMat);
-  back.scale.set(1.3, 0.62, 0.92);
-  back.position.set(-0.22, 0.08, 0);
+  const body = new THREE.Group();
+  g.add(body);
+
+  const coatMat = new THREE.MeshStandardMaterial({
+    color: DARK ? mix(PALETTE.background, PALETTE.foreground, 0.24) : mix(PALETTE.foreground, PALETTE.orange, 0.28),
+    emissive: PALETTE.accent,
+    emissiveIntensity: DARK ? 0.08 : 0.02,
+    roughness: 0.42,
+  });
+  const bellyMat = new THREE.MeshStandardMaterial({
+    color: mix(PALETTE.foreground, PALETTE.yellow, 0.35),
+    emissive: PALETTE.yellow,
+    emissiveIntensity: DARK ? 0.24 : 0.04,
+    roughness: 0.4,
+  });
+  const darkMat = new THREE.MeshStandardMaterial({
+    color: DARK ? mix(PALETTE.background, '#000000', 0.4) : '#181820',
+    roughness: 0.25,
+  });
+  const eyeMat = neonMat(PALETTE.yellow, 0.7, 0.15);
+  const whiskerMat = new THREE.MeshBasicMaterial({ color: PALETTE.foreground });
+
+  // Sleek arched torso & pale chest bib
+  const torso = new THREE.Mesh(new THREE.CapsuleGeometry(0.19, 0.42, 6, 10).rotateZ(Math.PI / 2), coatMat);
+  torso.scale.set(1.0, 0.88, 1.05);
+  torso.position.set(-0.08, 0.14, 0);
+  torso.castShadow = true;
+  const chest = new THREE.Mesh(new THREE.SphereGeometry(0.16, 10, 8), bellyMat);
+  chest.scale.set(1.1, 0.85, 0.92);
+  chest.position.set(0.12, 0.13, 0);
+  body.add(torso, chest);
+
+  // Expressive head + bright pale snout/muzzle + dark button nose + rounded ears
+  const head = new THREE.Mesh(new THREE.SphereGeometry(0.21, 12, 10), coatMat);
+  head.scale.set(1.12, 0.92, 1.04);
+  head.position.set(0.26, 0.27, 0);
+  head.castShadow = true;
+  const muzzle = new THREE.Mesh(new THREE.SphereGeometry(0.13, 10, 8), bellyMat);
+  muzzle.scale.set(1.05, 0.78, 1.18);
+  muzzle.position.set(0.42, 0.24, 0);
+  const nose = new THREE.Mesh(new THREE.SphereGeometry(0.055, 8, 8), darkMat);
+  nose.scale.set(1.1, 0.8, 1.25);
+  nose.position.set(0.52, 0.28, 0);
+  body.add(head, muzzle, nose);
+
   for (const s of [-1, 1]) {
-    const eye = new THREE.Mesh(new THREE.SphereGeometry(0.055, 8, 8), eyeMat);
-    eye.position.set(0.32, 0.22, s * 0.11);
-    g.add(eye);
+    // Rounded ears with pale inner patch
+    const ear = new THREE.Mesh(new THREE.SphereGeometry(0.075, 8, 8), coatMat);
+    ear.scale.set(0.65, 1.0, 0.85);
+    ear.position.set(0.16, 0.42, s * 0.16);
+    const earIn = new THREE.Mesh(new THREE.SphereGeometry(0.042, 8, 8), bellyMat);
+    earIn.position.set(0.18, 0.42, s * 0.16);
+    // Bright eyes with dark pupil (easy to read from above!)
+    const eyeRing = new THREE.Mesh(new THREE.SphereGeometry(0.055, 8, 8), eyeMat);
+    eyeRing.position.set(0.37, 0.34, s * 0.12);
+    const pupil = new THREE.Mesh(new THREE.SphereGeometry(0.032, 6, 6), darkMat);
+    pupil.position.set(0.41, 0.35, s * 0.13);
+    // Crisp cheek whiskers (3 per side)
+    for (let w = -1; w <= 1; w++) {
+      const wh = new THREE.Mesh(new THREE.BoxGeometry(0.02, 0.016, 0.24), whiskerMat);
+      wh.position.set(0.45, 0.23 + w * 0.025, s * 0.18);
+      wh.rotation.y = s * (-0.18 + w * 0.15);
+      body.add(wh);
+    }
+    body.add(ear, earIn, eyeRing, pupil);
   }
-  const ripple = new THREE.Mesh(new THREE.RingGeometry(0.34, 0.46, 20).rotateX(-Math.PI / 2), new THREE.MeshBasicMaterial({ color: PALETTE.red, transparent: true, opacity: 0.75, side: THREE.DoubleSide }));
-  ripple.position.y = 0.03;
-  g.add(head, back, ripple);
+
+  // Front swimming paws (reach up when popping up at a log tail!)
+  const paws = [];
+  for (const s of [-1, 1]) {
+    const paw = new THREE.Mesh(new THREE.CapsuleGeometry(0.055, 0.14, 4, 6), coatMat);
+    paw.rotation.z = -0.6;
+    paw.position.set(0.22, 0.12, s * 0.22);
+    body.add(paw);
+    paws.push(paw);
+  }
+
+  // Long tapered swimming tail (pivoted so it wags smoothly!)
+  const tailPivot = new THREE.Group();
+  tailPivot.position.set(-0.34, 0.12, 0);
+  const tail = new THREE.Mesh(new THREE.ConeGeometry(0.13, 0.56, 8).rotateZ(Math.PI / 2), coatMat);
+  tail.scale.set(1.0, 0.68, 0.95);
+  tail.position.set(-0.26, 0, 0);
+  tailPivot.add(tail);
+  body.add(tailPivot);
+
+  // Crisp bright water-foam wake & ripple ring on the water surface (never moves vertically with body dive)
+  const foamMat = new THREE.MeshBasicMaterial({ color: mix(PALETTE.foreground, PALETTE.cyan, 0.45), transparent: true, opacity: 0.78, side: THREE.DoubleSide });
+  const ripple = new THREE.Mesh(new THREE.RingGeometry(0.32, 0.46, 22).rotateX(-Math.PI / 2), foamMat);
+  ripple.position.set(0.12, 0.03, 0);
+  const foam = new THREE.Mesh(
+    new THREE.RingGeometry(0.18, 0.34, 18).rotateX(-Math.PI / 2),
+    new THREE.MeshBasicMaterial({ color: PALETTE.cyan, transparent: true, opacity: 0.55, side: THREE.DoubleSide }),
+  );
+  foam.position.set(0.12, 0.025, 0);
+  g.add(ripple, foam);
+
   g.visible = false;
-  return { group: g, ripple };
+  return { group: g, body, tail: tailPivot, paws, ripple, foam };
 }
 
 // Sculpted Bonus Fly Builder
@@ -1010,7 +1091,7 @@ let homeGatorState = { active: false, bay: -1, timer: 0, phase: 'none', cooldown
 let medianSnake = { active: false, x: -7, dir: 1, speed: 2.0, cooldown: 3 };
 let logSnake = { active: false, hostLog: null, relX: 0, dir: 1, speed: 1.4 };
 let ladyFrog = { active: false, hostLog: null, relX: 0, hopTimer: 1.5, facing: 1, cooldown: 4 };
-let otter = { active: false, row: 8, x: -9, dir: 1, speed: 3.4, cooldown: 5 };
+let otter = { active: false, row: 8, hostLog: null, tailOffset: -1.8, x: -9, phase: 'none', timer: 0, approachSpeed: 1.6, cooldown: 4 };
 let hudLivesCache = -1, hudLevelCache = -1, _booted = false;
 
 // Authentic 1981 Frogger lane definitions (scaled smoothly across levels 1..5+ loop)
@@ -1358,7 +1439,11 @@ function build() {
 
   const builtOtter = createOtterMesh();
   otterMesh = builtOtter.group;
+  otterBodyGroup = builtOtter.body;
+  otterTail = builtOtter.tail;
+  otterPaws = builtOtter.paws;
   otterRipple = builtOtter.ripple;
+  otterFoam = builtOtter.foam;
   applyBoardClip(otterMesh);
   scene.add(otterMesh);
 
@@ -1433,7 +1518,7 @@ function setupLevel(lvl, announce = true) {
   logSnakeMesh.visible = false;
   ladyFrog = { active: false, hostLog: null, relX: 0, hopTimer: 1.4, facing: 1, cooldown: 3.0 + random() * 3.5 };
   ladyFrogMesh.visible = false;
-  otter = { active: false, row: 8, x: -8.5, dir: 1, speed: 3.1 + level * 0.25, cooldown: 5 + random() * 4 };
+  otter = { active: false, row: 8, hostLog: null, tailOffset: -1.8, x: -9, phase: 'none', timer: 0, approachSpeed: 1.5 + level * 0.14, cooldown: 3.2 + random() * 2.5 };
   otterMesh.visible = false;
 
   spawnFrog();
@@ -1710,25 +1795,81 @@ function updateBonusAndPredators(dt) {
     }
   }
 
-  // River Otter (Level 3+, swims in river lane 8 or 11)
+  // River Otter (Level 3+): authentic 1981 behavior — emerges in the gap behind a log,
+  // swims up to its trailing tail, pops up to threaten the log's edge, then dives under!
   if (level >= 3) {
     if (otter.active) {
-      otter.x += otter.dir * otter.speed * dt;
-      otterMesh.position.set(otter.x, 0.02, ROW_TO_Z(otter.row));
-      otterMesh.rotation.y = otter.dir > 0 ? 0 : Math.PI;
-      if (Math.abs(otter.x) > 8.8) {
+      const log = otter.hostLog;
+      if (!log || log.x - log.len / 2 > 7.2 || log.x - log.len / 2 < -8.2) {
         otter.active = false;
+        otter.phase = 'none';
         otterMesh.visible = false;
-        otter.cooldown = Math.max(2.5, 6 - level * 0.4) + random() * 3;
+        otter.cooldown = Math.max(2.0, 4.8 - level * 0.35) + random() * 2.2;
+      } else {
+        if (otter.phase === 'emerge') {
+          otter.timer -= dt;
+          otter.tailOffset = Math.min(-0.34, otter.tailOffset + otter.approachSpeed * 0.45 * dt);
+          if (otter.timer <= 0) otter.phase = 'approach';
+        } else if (otter.phase === 'approach') {
+          otter.tailOffset += otter.approachSpeed * dt;
+          if (otter.tailOffset >= -0.34) {
+            otter.tailOffset = -0.34;
+            otter.phase = 'popup';
+            otter.timer = 1.05;
+          }
+        } else if (otter.phase === 'popup') {
+          otter.timer -= dt;
+          if (otter.timer <= 0) {
+            otter.phase = 'dive';
+            otter.timer = 0.48;
+            burst(otter.x, 0.12, ROW_TO_Z(otter.row), PALETTE.cyan, 10, 3.2, 0.4, 2.2);
+          }
+        } else if (otter.phase === 'dive') {
+          otter.timer -= dt;
+          otter.tailOffset += 0.75 * dt; // slips cleanly under the log tail as it dives
+          if (otter.timer <= 0) {
+            otter.active = false;
+            otter.phase = 'none';
+            otterMesh.visible = false;
+            otter.cooldown = Math.max(2.0, 4.8 - level * 0.35) + random() * 2.2;
+          }
+        }
+        otter.x = log.x - log.len / 2 + otter.tailOffset;
+        otterMesh.position.set(otter.x, 0, ROW_TO_Z(otter.row));
+        otterMesh.rotation.y = 0; // faces +X toward the log's trailing tail
       }
     } else {
       otter.cooldown -= dt;
       if (otter.cooldown <= 0) {
-        otter.row = random() < 0.5 ? 8 : 11;
-        otter.dir = 1;
-        otter.x = -8.4;
-        otter.active = true;
-        otterMesh.visible = true;
+        // Pick a log in rows 8, 9, or 11 whose trailing gap is cleanly visible on screen
+        const logRows = [8, 9, 11];
+        const choices = [];
+        for (const r of logRows) {
+          const lane = laneByRow[r];
+          if (!lane) continue;
+          const gap = lane.span / lane.items.length;
+          for (const it of lane.items) {
+            if (it.kind !== 'log') continue;
+            const tailX = it.x - it.len / 2;
+            if (tailX > -4.6 && tailX < 3.6) choices.push({ r, it, openGap: Math.max(1.2, gap - it.len) });
+          }
+        }
+        if (choices.length) {
+          const pick = choices[Math.floor(random() * choices.length)];
+          otter.row = pick.r;
+          otter.hostLog = pick.it;
+          otter.tailOffset = -Math.min(2.05, pick.openGap * 0.62);
+          otter.x = pick.it.x - pick.it.len / 2 + otter.tailOffset;
+          otter.phase = 'emerge';
+          otter.timer = 0.35;
+          otter.active = true;
+          otterMesh.position.set(otter.x, 0, ROW_TO_Z(otter.row));
+          otterMesh.rotation.y = 0;
+          otterMesh.visible = true;
+          burst(otter.x, 0.12, ROW_TO_Z(otter.row), PALETTE.cyan, 8, 2.6, 0.35, 1.8);
+        } else {
+          otter.cooldown = 0.4;
+        }
       }
     }
   }
@@ -1884,9 +2025,10 @@ function update(dt) {
       if (Math.abs(frogX - sx) < 0.68) return killFrog('snake');
     }
 
-    // River Otter hazard (row 8 or 11)
-    if (otter.active && frogRow === otter.row) {
-      if (Math.abs(frogX - otter.x) < 0.68) return killFrog('otter');
+    // River Otter hazard: snatches frogs standing on the trailing end of a log when popped up!
+    if (otter.active && frogRow === otter.row && (otter.phase === 'popup' || otter.phase === 'approach')) {
+      const reach = otter.phase === 'popup' ? 0.92 : 0.68;
+      if (Math.abs(frogX - otter.x) < reach) return killFrog('otter');
     }
   }
 }
@@ -1963,11 +2105,37 @@ function draw(dt) {
   if (medianSnake.active) animateSnake(medianSnakeSegs, 0);
   if (logSnake.active) animateSnake(logSnakeSegs, 2.1);
 
-  // Animate Otter ripple
+  // Animate Otter swimming posture, log-tail pop-up lunge, dive, wagging tail & crisp water wake
   if (otter.active) {
-    const s = 0.85 + 0.45 * ((animTime * 2) % 1);
-    otterRipple.scale.setScalar(s);
-    otterRipple.material.opacity = 1 - ((animTime * 2) % 1);
+    let targetY = 0.04, targetPitch = 0;
+    if (otter.phase === 'emerge') {
+      const p = 1 - THREE.MathUtils.clamp(otter.timer / 0.35, 0, 1);
+      targetY = THREE.MathUtils.lerp(-0.42, 0.04, p);
+      targetPitch = THREE.MathUtils.lerp(0.45, 0.06, p);
+    } else if (otter.phase === 'approach') {
+      targetY = 0.04 + Math.sin(animTime * 10) * 0.035;
+      targetPitch = 0.05 + Math.sin(animTime * 10) * 0.06;
+    } else if (otter.phase === 'popup') {
+      targetY = 0.20 + Math.sin(animTime * 12) * 0.05;
+      targetPitch = 0.42 + Math.sin(animTime * 12) * 0.08;
+    } else if (otter.phase === 'dive') {
+      const p = 1 - THREE.MathUtils.clamp(otter.timer / 0.48, 0, 1);
+      targetY = THREE.MathUtils.lerp(0.14, -0.52, p);
+      targetPitch = THREE.MathUtils.lerp(0.1, -0.75, p);
+    }
+    otterBodyGroup.position.y = THREE.MathUtils.damp(otterBodyGroup.position.y, targetY, 16, dt);
+    otterBodyGroup.rotation.z = THREE.MathUtils.damp(otterBodyGroup.rotation.z, targetPitch, 14, dt);
+    otterTail.rotation.y = Math.sin(animTime * 14) * 0.42;
+    const pawWave = otter.phase === 'popup' ? 0.55 + Math.sin(animTime * 16) * 0.25 : -0.55 + Math.sin(animTime * 11) * 0.25;
+    otterPaws[0].rotation.z = pawWave;
+    otterPaws[1].rotation.z = -pawWave * 0.2 + (otter.phase === 'popup' ? 0.5 : -0.55);
+
+    const w1 = (animTime * 1.9) % 1;
+    const w2 = (animTime * 1.9 + 0.5) % 1;
+    otterRipple.scale.setScalar(0.85 + w1 * 0.75);
+    otterRipple.material.opacity = (1 - w1) * 0.85;
+    otterFoam.scale.setScalar(0.75 + w2 * 0.65);
+    otterFoam.material.opacity = (1 - w2) * 0.65;
   }
 
   // Animate Lady Frog idle bob
