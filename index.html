@@ -85,8 +85,8 @@
     <tr><td class="key">↑ ↓ ← → / W A S D</td><td>Hop one lane or space</td></tr>
     <tr><td class="key">Home Bays (×5)</td><td>+50 + timer bonus · fill all 5 for +1,000</td></tr>
     <tr><td class="key">Fly / Lady Frog</td><td>+200 bonus each (bring Lady Frog home!)</td></tr>
-    <tr><td class="key">Hazards</td><td>Traffic, water, diving turtles, croc jaws, snakes, otters</td></tr>
-    <tr><td class="key">Extra Life</td><td>Awarded at 10,000 points</td></tr>
+    <tr><td class="key">Hazards</td><td>Traffic, water, diving turtles, croc jaws, snake heads, otters</td></tr>
+    <tr><td class="key">Extra Life</td><td>One extra frog at 20,000 points</td></tr>
     <tr><td class="key">Space</td><td>Start, play again</td></tr>
     <tr><td class="key">Esc / P</td><td>Pause, resume, back to all games</td></tr>
     <tr><td class="key">M</td><td>Sound on or off</td></tr>
@@ -303,9 +303,11 @@ const BOARD_HALF_W = 7.0;              // 14 tiles wide (-7..+7)
 const BAY_X = [-6, -3, 0, 3, 6];       // 5 authentic home bays across the top bank
 const ROW_TO_Z = r => 6 - r;           // row 0 (start) -> z=+6, row 12 (homes) -> z=-6
 const HOP_TIME = 0.095;                // snappy 1981 arcade hop arc
-const FROG_TIME_MAX = 30.0;            // 60 half-seconds (10 pts per remaining half-sec)
-const EXTRA_LIFE_FIRST = 10000;
-const EXTRA_LIFE_STEP = 20000;
+const FROG_TICKS_MAX = 60;             // exact 1981 ROM: 60 timer steps (0x3C)
+const FROG_TICK_SEC = 32 / 60;         // exact 1981 ROM: 32 frames/step at 60Hz (32.0s total)
+const FROG_TIME_MAX = FROG_TICKS_MAX * FROG_TICK_SEC;
+const FROG_LOW_TIME = 10 * FROG_TICK_SEC; // exact 1981 ROM: low-time alert at 10 ticks (5.33s)
+const EXTRA_LIFE_SCORE = 20000;        // exact 1981 ROM (0x2E08): single extra frog at 20,000 pts
 
 const mix = (a, b, t) => new THREE.Color(a).lerp(new THREE.Color(b), t);
 const hexOf = (c) => '#' + c.getHexString();
@@ -1078,45 +1080,56 @@ function createHomeGatorMesh() {
 // =============================================================================
 // GAME STATE & AUTHENTIC 1981 LEVEL CONFIG
 // =============================================================================
-let level = 1, lives = 3, nextExtraLife = EXTRA_LIFE_FIRST;
+let level = 1, lives = 3, extraLifeAwarded = false;
 let homesFilled = [false, false, false, false, false];
 let frogX = 0, frogRow = 0, frogFacing = 0, maxRowReached = 0;
 let hopping = false, hopT = 0, hopStartX = 0, hopStartRow = 0, hopEndX = 0, hopEndRow = 0;
 let queuedDir = null;
-let frogTime = FROG_TIME_MAX, lastWarnSec = 99;
+let frogTime = FROG_TIME_MAX, lastWarnTick = 99;
 let carryingLady = false;
 let deadTimer = 0, deathKind = '', levelClearTimer = 0;
 let bannerTimer = 0, scorePop = 0, animTime = 0;
 let lanes = [], laneByRow = [];  // 10 active lanes indexed by row for O(1) lookup
-let flyState = { active: false, bay: -1, timer: 0, cooldown: 3.5 };
-let homeGatorState = { active: false, bay: -1, timer: 0, phase: 'none', cooldown: 6 };
-let medianSnake = { active: false, x: -7, dir: 1, speed: 2.0, cooldown: 3 };
-let logSnake = { active: false, hostLog: null, relX: 0, dir: 1, speed: 1.4 };
-let ladyFrog = { active: false, hostLog: null, relX: 0, hopTimer: 1.5, facing: 1, cooldown: 4 };
+let homeSlotCycle = 0;           // exact 1981 ROM 256-frame home-bay cycle (odd lv=Fly, even lv=Gator)
+let flyState = { active: false, bay: -1 };
+let homeGatorState = { active: false, bay: -1, phase: 'none' };
+let medianSnake = { active: false, x: -7, dir: 1, speed: 2.0, cooldown: 3.5 };
+let logSnake = { active: false, hostLog: null, relX: 0, dir: 1, speed: 1.4, cooldown: 3.0 };
+let ladyFrog = { active: false, hostLog: null, relX: 0, hopTimer: 1.0, facing: 1, cooldown: 3.5 };
 let otter = { active: false, row: 8, hostLog: null, tailOffset: -1.8, x: -9, phase: 'none', timer: 0, approachSpeed: 1.6, cooldown: 4 };
 let hudLivesCache = -1, hudLevelCache = -1, _booted = false;
 
-// Authentic 1981 Frogger lane definitions (scaled smoothly across levels 1..5+ loop)
+// Exact 1981 Konami Frogger ROM 5-stage lane object counts (0x226A..0x230E, wraps at Level 6+)
+const STAGE_COUNTS = [
+  /* Lv 1 (Tier 0) */ { r1: 3, r2: 3, r3: 3, r4: 1, r5: 2,  t3: 4, sLog: 3, lLog: 2, t2: 4, topLog: 3 },
+  /* Lv 2 (Tier 1) */ { r1: 4, r2: 4, r3: 4, r4: 2, r5: 3,  t3: 3, sLog: 3, lLog: 1, t2: 5, topLog: 3 },
+  /* Lv 3 (Tier 2) */ { r1: 4, r2: 4, r3: 5, r4: 2, r5: 3,  t3: 3, sLog: 3, lLog: 1, t2: 4, topLog: 2 },
+  /* Lv 4 (Tier 3) */ { r1: 4, r2: 4, r3: 4, r4: 3, r5: 4,  t3: 3, sLog: 2, lLog: 1, t2: 3, topLog: 2 },
+  /* Lv 5 (Tier 4) */ { r1: 5, r2: 4, r3: 5, r4: 4, r5: 3,  t3: 2, sLog: 2, lLog: 1, t2: 3, topLog: 1 },
+];
+
+// Authentic 1981 Frogger lane definitions (exact 5-stage ROM table cycling faster each loop)
 function buildLevelLanes(lvl) {
   // Clear previous dynamic lane meshes
   while (laneEntitiesGroup.children.length) laneEntitiesGroup.remove(laneEntitiesGroup.children[0]);
   lanes = [];
   laneByRow = [];
 
-  // Classic 1981 Frogger loops a 5-stage difficulty curve that climbs faster each cycle
+  // Classic 1981 Frogger loops a 5-stage lane table (0x05FF..0x0606) while speed & hazards keep scaling
   const cycle = Math.floor((lvl - 1) / 5);
   const stage = (lvl - 1) % 5; // 0..4
-  const speedMult = 1 + stage * 0.17 + cycle * 0.28;
-  const riverMult = 1 + stage * 0.14 + cycle * 0.22;
+  const sc = STAGE_COUNTS[stage];
+  const speedMult = 1 + stage * 0.16 + cycle * 0.25;
+  const riverMult = 1 + stage * 0.13 + cycle * 0.20;
   const span = 18.6; // full wrap distance cleanly wider than visible 14-unit board
 
-  // Road rows 1..5 (exact 1981 Frogger alternating directions & vehicle types)
+  // Road rows 1..5 (exact 1981 Frogger alternating directions, vehicle types & 5-stage counts)
   const roadSpecs = [
-    { row: 1, dir: -1, kind: 'buggy', len: 1.05, speed: 1.85 * speedMult, count: stage >= 3 ? 4 : 3 },
-    { row: 2, dir:  1, kind: 'dozer', len: 1.10, speed: 1.50 * speedMult, count: 3 },
-    { row: 3, dir: -1, kind: 'sedan', len: 1.10, speed: 2.25 * speedMult, count: stage >= 2 ? 4 : 3 },
-    { row: 4, dir:  1, kind: 'racer', len: 1.15, speed: (3.65 + stage * 0.45) * (1 + cycle * 0.18), count: stage >= 2 ? 2 : 1 },
-    { row: 5, dir: -1, kind: 'truck', len: 2.15, speed: 1.95 * speedMult, count: stage >= 1 ? 3 : 2 },
+    { row: 1, dir: -1, kind: 'buggy', len: 1.05, speed: 1.85 * speedMult, count: sc.r1 },
+    { row: 2, dir:  1, kind: 'dozer', len: 1.10, speed: 1.50 * speedMult, count: sc.r2 },
+    { row: 3, dir: -1, kind: 'sedan', len: 1.10, speed: 2.25 * speedMult, count: sc.r3 },
+    { row: 4, dir:  1, kind: 'racer', len: 1.15, speed: (3.65 + stage * 0.42) * (1 + cycle * 0.18), count: sc.r4 },
+    { row: 5, dir: -1, kind: 'truck', len: 2.15, speed: 1.95 * speedMult, count: sc.r5 },
   ];
 
   for (const s of roadSpecs) {
@@ -1135,14 +1148,13 @@ function buildLevelLanes(lvl) {
     laneByRow[s.row] = lane;
   }
 
-  // River rows 7..11 (exact 1981 Frogger: Turtles move LEFT, Logs/Crocs move RIGHT!)
-  const logShrink = Math.min(0.45, cycle * 0.15 + (stage >= 4 ? 0.15 : 0));
+  // River rows 7..11 (exact 1981 Frogger: Turtles LEFT, Logs/Crocs RIGHT, exact 5-stage counts!)
   const riverSpecs = [
-    { row: 7,  dir: -1, kind: 'turtles', count: 4, tCount: 3, len: 2.85, speed: 1.90 * riverMult, divers: lvl >= 3 ? 2 : 1 },
-    { row: 8,  dir:  1, kind: 'log',     count: 3, len: 2.85 - logShrink * 0.6, speed: 1.45 * riverMult },
-    { row: 9,  dir:  1, kind: 'log',     count: 2, len: 5.45 - logShrink * 1.1, speed: 2.45 * riverMult },
-    { row: 10, dir: -1, kind: 'turtles', count: 4, tCount: 2, len: 1.95, speed: 2.30 * riverMult, divers: lvl >= 3 ? 2 : 1 },
-    { row: 11, dir:  1, kind: 'log',     count: 3, len: 3.85 - logShrink * 0.8, speed: 2.05 * riverMult, hasCroc: lvl >= 2 },
+    { row: 7,  dir: -1, kind: 'turtles', count: sc.t3,     tCount: 3, len: 2.85, speed: 1.90 * riverMult, divers: lvl >= 3 ? Math.min(2, sc.t3 - 1) : 1 },
+    { row: 8,  dir:  1, kind: 'log',     count: sc.sLog,   len: 2.85, speed: 1.45 * riverMult },
+    { row: 9,  dir:  1, kind: 'log',     count: sc.lLog,   len: 5.45, speed: 2.45 * riverMult },
+    { row: 10, dir: -1, kind: 'turtles', count: sc.t2,     tCount: 2, len: 1.95, speed: 2.30 * riverMult, divers: lvl >= 3 ? Math.min(2, sc.t2 - 1) : 1 },
+    { row: 11, dir:  1, kind: 'log',     count: sc.topLog, len: 3.85, speed: 2.05 * riverMult, hasCroc: lvl >= 2, permCroc: lvl >= 5 },
   ];
 
   for (const s of riverSpecs) {
@@ -1163,12 +1175,20 @@ function buildLevelLanes(lvl) {
           submerged: false, dipLevel: 0,
         });
       } else if (s.hasCroc && i === 0) {
-        const mesh = applyBoardClip(createCrocMesh());
-        mesh.position.set(x, 0, ROW_TO_Z(s.row));
-        laneEntitiesGroup.add(mesh);
+        // Exact 1981 ROM (0x27EA..0x289B): Lv 2-4 alternates log <-> crocodile each wrap; Lv 5+ permanent crocodile!
+        const holder = new THREE.Group();
+        const crocMesh = applyBoardClip(createCrocMesh());
+        const logMesh = applyBoardClip(createLogMesh(s.len));
+        holder.add(crocMesh, logMesh);
+        holder.position.set(x, 0, ROW_TO_Z(s.row));
+        laneEntitiesGroup.add(holder);
+        const startCroc = true;
+        crocMesh.visible = startCroc;
+        logMesh.visible = !startCroc;
         items.push({
-          x, len: 3.0, mesh, kind: 'croc',
-          jawPhase: random() * 4.5, jawOpen: false,
+          x, len: startCroc ? 3.0 : s.len, logLen: s.len, mesh: holder, crocMesh, logMesh,
+          kind: 'croc', crocActive: startCroc, permCroc: s.permCroc,
+          jawPhase: random() * (112 / 60), jawOpen: false,
         });
       } else {
         const mesh = applyBoardClip(createLogMesh(s.len));
@@ -1193,13 +1213,12 @@ function showBanner(title, sub = '', dur = 1.6) {
 function addScore(pts) {
   score += pts;
   scorePop = 1;
-  if (score >= nextExtraLife) {
-    nextExtraLife += EXTRA_LIFE_STEP;
-    if (lives < 5) {
-      lives++;
-      sfxExtraLife();
-      showBanner('EXTRA LIFE!', '+1 FROGGY', 1.8);
-    }
+  // Exact 1981 Konami ROM (0x08E0..0x0935): one extra frog at 20,000 pts, unconditionally (no cap at 3 or 5!)
+  if (!extraLifeAwarded && score >= EXTRA_LIFE_SCORE) {
+    extraLifeAwarded = true;
+    lives++;
+    sfxExtraLife();
+    showBanner('EXTRA LIFE!', '+1 FROGGY', 1.8);
   }
 }
 
@@ -1213,7 +1232,7 @@ function spawnFrog() {
   queuedDir = null;
   carryingLady = false;
   frogTime = FROG_TIME_MAX;
-  lastWarnSec = 99;
+  lastWarnTick = 99;
   deadTimer = 0;
   deathKind = '';
   frogGroup.visible = true;
@@ -1511,17 +1530,18 @@ function setupLevel(lvl, announce = true) {
   buildLevelLanes(level);
 
   // Reset hazards for new level
-  flyState = { active: false, bay: -1, timer: 0, cooldown: 2.5 + random() * 2.5 };
+  homeSlotCycle = 1.6; // starts clean, first Fly (odd lv) / Home Gator (even lv) arrives quickly
+  flyState = { active: false, bay: -1 };
   flyMesh.visible = false;
-  homeGatorState = { active: false, bay: -1, timer: 0, phase: 'none', cooldown: 4.5 + random() * 3.5 };
+  homeGatorState = { active: false, bay: -1, phase: 'none' };
   homeGatorMesh.visible = false;
-  medianSnake = { active: false, x: -7.5, dir: 1, speed: 1.9 + level * 0.25, cooldown: 3.5 + random() * 3 };
+  medianSnake = { active: false, x: -7.5, dir: 1, speed: 1.9 + level * 0.22, cooldown: 3.2 + random() * 2.5 };
   medianSnakeMesh.visible = false;
-  logSnake = { active: false, hostLog: null, relX: 0, dir: 1, speed: 1.2 + level * 0.15 };
+  logSnake = { active: false, hostLog: null, relX: 0, dir: 1, speed: 1.2 + level * 0.14, cooldown: 2.2 + random() * 2.0 };
   logSnakeMesh.visible = false;
-  ladyFrog = { active: false, hostLog: null, relX: 0, hopTimer: 1.4, facing: 1, cooldown: 3.0 + random() * 3.5 };
+  ladyFrog = { active: false, hostLog: null, relX: 0, hopTimer: 1.0, facing: 1, cooldown: 3.0 + random() * 3.0 };
   ladyFrogMesh.visible = false;
-  otter = { active: false, row: 8, hostLog: null, tailOffset: -1.8, x: -9, phase: 'none', timer: 0, approachSpeed: 1.5 + level * 0.14, cooldown: 3.2 + random() * 2.5 };
+  otter = { active: false, row: 8, hostLog: null, tailOffset: -1.8, x: -9, phase: 'none', timer: 0, approachSpeed: 1.5 + level * 0.14, cooldown: Math.max(1.8, 4.4 - level * 0.28) + random() * 2.2 };
   otterMesh.visible = false;
 
   spawnFrog();
@@ -1531,7 +1551,7 @@ function setupLevel(lvl, announce = true) {
 function reset() {
   score = 0;
   lives = 3;
-  nextExtraLife = EXTRA_LIFE_FIRST;
+  extraLifeAwarded = false;
   levelClearTimer = 0;
   bannerTimer = 0;
   hudLivesCache = -1;
@@ -1584,15 +1604,14 @@ function checkHomeLanding() {
     return killFrog('gator');
   }
 
-  // Safe home landing! Award final forward-hop +10 (1981 authentic) plus +50 home & timer bonus
-  if (maxRowReached < 12) { maxRowReached = 12; addScore(10); }
+  // Safe home landing! Exact 1981 ROM (0x1FD9 + 0x1F3B + 0x08D7): flat +50 home (no +10 hop on row 12) + 10 pts per remaining timer tick
   homesFilled[hitBay] = true;
   homeFrogMeshes[hitBay].visible = true;
   homePadRings[hitBay].material.color.set(PALETTE.green);
   const bx = BAY_X[hitBay];
 
   let bonus = 50;
-  const timeBonus = Math.max(0, Math.ceil(frogTime * 2) * 10);
+  const timeBonus = Math.max(0, Math.floor(frogTime / FROG_TICK_SEC)) * 10;
   bonus += timeBonus;
   const extras = [];
 
@@ -1637,8 +1656,9 @@ function updateLanes(dt) {
     const vx = lane.dir * lane.speed;
     for (const item of lane.items) {
       item.x += vx * dt;
-      if (lane.dir > 0 && item.x > halfSpan) item.x -= lane.span;
-      else if (lane.dir < 0 && item.x < -halfSpan) item.x += lane.span;
+      let wrapped = false;
+      if (lane.dir > 0 && item.x > halfSpan) { item.x -= lane.span; wrapped = true; }
+      else if (lane.dir < 0 && item.x < -halfSpan) { item.x += lane.span; wrapped = true; }
       item.mesh.position.x = item.x;
 
       if (item.kind === 'turtles' && item.canDive) {
@@ -1657,9 +1677,17 @@ function updateLanes(dt) {
           item.dipLevel = 1 - (p - 0.89) / 0.11;
         }
       } else if (item.kind === 'croc') {
-        item.jawPhase = (item.jawPhase + dt) % 4.4;
-        // Mouth opens wide during 2.6..4.0 (clear 1.4s danger window)
-        item.jawOpen = item.jawPhase >= 2.6 && item.jawPhase <= 4.0;
+        // Exact 1981 ROM (0x2891): Levels 2-4 alternate log <-> croc each wrap; Level 5+ permanent croc!
+        if (wrapped && !item.permCroc) {
+          item.crocActive = !item.crocActive;
+          item.crocMesh.visible = item.crocActive;
+          item.logMesh.visible = !item.crocActive;
+          item.len = item.crocActive ? 3.0 : item.logLen;
+        }
+        // Exact 1981 ROM (0x2933..0x2968): 112-frame cycle (64 closed = 1.07s, 48 open/deadly = 0.80s)
+        const crocCycle = 112 / 60;
+        item.jawPhase = (item.jawPhase + dt) % crocCycle;
+        item.jawOpen = item.crocActive && item.jawPhase >= (64 / 60);
       }
     }
   }
@@ -1669,134 +1697,148 @@ function updateBonusAndPredators(dt) {
   const emptyBays = [];
   for (let i = 0; i < 5; i++) if (!homesFilled[i]) emptyBays.push(i);
 
-  // Bonus Fly in an empty home bay (all levels)
-  if (flyState.active) {
-    flyState.timer -= dt;
-    if (flyState.timer <= 0 || homesFilled[flyState.bay]) {
+  // Exact 1981 ROM (0x1A74..0x1AC8): 256-frame (4.27s) home-bay cycle; BIT 0 of level chooses Fly (odd) vs Home Gator (even)!
+  const prevCycle = homeSlotCycle;
+  const cycleDur = 256 / 60;
+  homeSlotCycle = (homeSlotCycle + dt) % cycleDur;
+  const cycleWrapped = homeSlotCycle < prevCycle;
+
+  if (level % 2 === 1) {
+    // Odd levels (1, 3, 5...): Bonus Fly only (visible 112 frames = 1.87s, then hidden)
+    homeGatorState.active = false;
+    homeGatorState.phase = 'none';
+    homeGatorMesh.visible = false;
+    if (cycleWrapped && emptyBays.length) {
+      flyState.bay = emptyBays[Math.floor(random() * emptyBays.length)];
+      flyState.active = true;
+      flyMesh.visible = true;
+    }
+    if (flyState.active && (homeSlotCycle >= 112 / 60 || homesFilled[flyState.bay])) {
       flyState.active = false;
       flyMesh.visible = false;
-      flyState.cooldown = 4 + random() * 4;
     }
-  } else if (emptyBays.length) {
-    flyState.cooldown -= dt;
-    if (flyState.cooldown <= 0) {
-      const candidates = emptyBays.filter(b => !(homeGatorState.active && homeGatorState.bay === b));
-      if (candidates.length) {
-        flyState.bay = candidates[Math.floor(random() * candidates.length)];
-        flyState.active = true;
-        flyState.timer = 5.5;
-        flyMesh.visible = true;
-      }
+  } else {
+    // Even levels (2, 4, 6...): Home Gator only (80 frames = 1.33s safe peek, 96 frames = 1.60s deadly snap, then hides)
+    flyState.active = false;
+    flyMesh.visible = false;
+    if (cycleWrapped && emptyBays.length) {
+      homeGatorState.bay = emptyBays[Math.floor(random() * emptyBays.length)];
+      homeGatorState.active = true;
+      homeGatorState.phase = 'peek';
+      homeGatorMesh.position.set(BAY_X[homeGatorState.bay], 0.04, -6.65);
+      homeGatorJaw.rotation.x = -0.05;
+      homeGatorMesh.visible = true;
     }
-  }
-
-  // Home Bay Crocodile (Level 2+)
-  if (level >= 2) {
     if (homeGatorState.active) {
-      homeGatorState.timer -= dt;
-      if (homesFilled[homeGatorState.bay] || homeGatorState.timer <= 0) {
+      if (homesFilled[homeGatorState.bay] || homeSlotCycle >= 176 / 60) {
         homeGatorState.active = false;
         homeGatorState.phase = 'none';
         homeGatorMesh.visible = false;
-        homeGatorState.cooldown = Math.max(2.5, 6.5 - level * 0.5) + random() * 3;
       } else {
-        // First 1.2s peek (safe telegraph), middle 2.6s snap (deadly), last 0.6s retreat
-        const elapsed = 4.4 - homeGatorState.timer;
-        homeGatorState.phase = elapsed < 1.2 ? 'peek' : elapsed < 3.8 ? 'snap' : 'retreat';
-      }
-    } else if (emptyBays.length) {
-      homeGatorState.cooldown -= dt;
-      if (homeGatorState.cooldown <= 0) {
-        const candidates = emptyBays.filter(b => !(flyState.active && flyState.bay === b));
-        if (candidates.length) {
-          homeGatorState.bay = candidates[Math.floor(random() * candidates.length)];
-          homeGatorState.active = true;
-          homeGatorState.timer = 4.4;
-          homeGatorState.phase = 'peek';
-          homeGatorMesh.position.set(BAY_X[homeGatorState.bay], 0.04, -6.65);
-          homeGatorJaw.rotation.x = -0.05;
-          homeGatorMesh.visible = true;
-        }
+        homeGatorState.phase = homeSlotCycle < 80 / 60 ? 'peek' : 'snap';
       }
     }
   }
 
-  // Median Snake (Level 2+)
-  if (level >= 2) {
-    if (medianSnake.active) {
-      medianSnake.x += medianSnake.dir * medianSnake.speed * dt;
-      if (medianSnake.x > 6.2) medianSnake.dir = -1;
-      else if (medianSnake.x < -6.2) medianSnake.dir = 1;
-      medianSnakeMesh.position.set(medianSnake.x, 0.06, ROW_TO_Z(6));
-      medianSnakeMesh.rotation.y = medianSnake.dir > 0 ? 0 : Math.PI;
-    } else {
-      medianSnake.cooldown -= dt;
-      if (medianSnake.cooldown <= 0) {
-        medianSnake.active = true;
-        medianSnake.dir = random() < 0.5 ? 1 : -1;
-        medianSnake.x = -medianSnake.dir * 6.5;
-        medianSnakeMesh.visible = true;
-      }
-    }
-  }
-
-  // Long-Log Lane (row 9): Lady Frog (all levels) & Log Snake (Level 3+)
-  const longLane = laneByRow[9];
-  if (longLane && longLane.items.length) {
-    // Lady Frog
+  // Exact 1981 ROM (0x26A6..0x27B2, Y = 0x60): Lady Frog rides Row 8 (short/medium log, all levels!), hops every 60 frames (1.0s)!
+  const shortLane = laneByRow[8];
+  if (shortLane && shortLane.items.length) {
     if (ladyFrog.active) {
       const log = ladyFrog.hostLog;
       if (!log || Math.abs(log.x) > 8.6) {
         ladyFrog.active = false;
         ladyFrogMesh.visible = false;
-        ladyFrog.cooldown = 5 + random() * 4;
+        ladyFrog.cooldown = 4.5 + random() * 4.0;
       } else {
         ladyFrog.hopTimer -= dt;
         if (ladyFrog.hopTimer <= 0) {
-          ladyFrog.hopTimer = 1.2 + random() * 1.1;
-          const half = log.len / 2 - 0.65;
-          let next = ladyFrog.relX + (random() < 0.5 ? 0.85 : -0.85);
-          if (next > half) next = ladyFrog.relX - 0.85;
-          if (next < -half) next = ladyFrog.relX + 0.85;
+          ladyFrog.hopTimer = 1.0; // exact 60 frames (0x3C)
+          const half = log.len / 2 - 0.55;
+          let next = ladyFrog.relX + (random() < 0.5 ? 0.72 : -0.72);
+          if (next > half) next = ladyFrog.relX - 0.72;
+          if (next < -half) next = ladyFrog.relX + 0.72;
           ladyFrog.facing = next > ladyFrog.relX ? -Math.PI / 2 : Math.PI / 2;
           ladyFrog.relX = THREE.MathUtils.clamp(next, -half, half);
         }
-        ladyFrogMesh.position.set(log.x + ladyFrog.relX, 0.28, ROW_TO_Z(9));
+        ladyFrogMesh.position.set(log.x + ladyFrog.relX, 0.28, ROW_TO_Z(8));
         ladyFrogMesh.rotation.y = ladyFrog.facing;
       }
     } else if (!carryingLady) {
       ladyFrog.cooldown -= dt;
       if (ladyFrog.cooldown <= 0) {
-        // Spawn on a log entering from the left side
-        const candidate = longLane.items.find(it => it.x < -5.5 && it !== logSnake.hostLog);
+        const candidate = shortLane.items.find(it => it.x < -5.5);
         if (candidate) {
           ladyFrog.hostLog = candidate;
           ladyFrog.relX = 0;
+          ladyFrog.hopTimer = 1.0;
           ladyFrog.active = true;
           ladyFrogMesh.visible = true;
         }
       }
     }
+  }
 
-    // Log Snake (Level 3+)
-    if (level >= 3) {
-      if (!logSnake.active) {
-        const candidate = longLane.items.find(it => it !== ladyFrog.hostLog);
-        if (candidate) {
-          logSnake.hostLog = candidate;
-          logSnake.relX = 0;
-          logSnake.dir = 1;
-          logSnake.active = true;
-          logSnakeMesh.visible = true;
-        }
+  // Exact 1981 ROM Snakes (0x2970..0x2B82): start at Level 3; Lv 3-5 max 1 active snake (median OR long log); Lv 6+ up to 2 simultaneous!
+  const longLane = laneByRow[9];
+  if (level >= 3) {
+    const maxSnakes = level >= 6 ? 2 : 1;
+    let activeSnakes = (medianSnake.active ? 1 : 0) + (logSnake.active ? 1 : 0);
+
+    // Update Median Snake (row 6)
+    if (medianSnake.active) {
+      medianSnake.x += medianSnake.dir * medianSnake.speed * dt;
+      if ((medianSnake.dir > 0 && medianSnake.x > 7.6) || (medianSnake.dir < 0 && medianSnake.x < -7.6)) {
+        medianSnake.active = false;
+        medianSnakeMesh.visible = false;
+        medianSnake.cooldown = Math.max(1.8, 4.2 - level * 0.22) + random() * 2.2;
+        activeSnakes--;
+      } else {
+        medianSnakeMesh.position.set(medianSnake.x, 0.06, ROW_TO_Z(6));
+        medianSnakeMesh.rotation.y = medianSnake.dir > 0 ? 0 : Math.PI;
       }
+    } else if (activeSnakes < maxSnakes) {
+      medianSnake.cooldown -= dt;
+      if (medianSnake.cooldown <= 0) {
+        medianSnake.active = true;
+        medianSnake.dir = random() < 0.5 ? 1 : -1;
+        medianSnake.x = -medianSnake.dir * 6.9;
+        medianSnakeMesh.position.set(medianSnake.x, 0.06, ROW_TO_Z(6));
+        medianSnakeMesh.rotation.y = medianSnake.dir > 0 ? 0 : Math.PI;
+        medianSnakeMesh.visible = true;
+        activeSnakes++;
+      }
+    }
+
+    // Update Log Snake (row 9, giant long log)
+    if (longLane && longLane.items.length) {
       if (logSnake.active && logSnake.hostLog) {
-        const half = logSnake.hostLog.len / 2 - 0.7;
-        logSnake.relX += logSnake.dir * logSnake.speed * dt;
-        if (logSnake.relX > half) { logSnake.relX = half; logSnake.dir = -1; }
-        else if (logSnake.relX < -half) { logSnake.relX = -half; logSnake.dir = 1; }
-        logSnakeMesh.position.set(logSnake.hostLog.x + logSnake.relX, 0.28, ROW_TO_Z(9));
-        logSnakeMesh.rotation.y = logSnake.dir > 0 ? 0 : Math.PI;
+        if (Math.abs(logSnake.hostLog.x) > 8.8) {
+          logSnake.active = false;
+          logSnakeMesh.visible = false;
+          logSnake.cooldown = Math.max(1.5, 3.4 - level * 0.18) + random() * 2.0;
+          activeSnakes--;
+        } else {
+          const half = logSnake.hostLog.len / 2 - 0.7;
+          logSnake.relX += logSnake.dir * logSnake.speed * dt;
+          if (logSnake.relX > half) { logSnake.relX = half; logSnake.dir = -1; }
+          else if (logSnake.relX < -half) { logSnake.relX = -half; logSnake.dir = 1; }
+          logSnakeMesh.position.set(logSnake.hostLog.x + logSnake.relX, 0.28, ROW_TO_Z(9));
+          logSnakeMesh.rotation.y = logSnake.dir > 0 ? 0 : Math.PI;
+        }
+      } else if (activeSnakes < maxSnakes) {
+        logSnake.cooldown -= dt;
+        if (logSnake.cooldown <= 0) {
+          const candidate = longLane.items.find(it => it.x < -3.5) || longLane.items[0];
+          if (candidate) {
+            logSnake.hostLog = candidate;
+            logSnake.relX = 0;
+            logSnake.dir = 1;
+            logSnake.active = true;
+            logSnakeMesh.position.set(candidate.x, 0.28, ROW_TO_Z(9));
+            logSnakeMesh.rotation.y = 0;
+            logSnakeMesh.visible = true;
+          }
+        }
       }
     }
   }
@@ -1906,11 +1948,11 @@ function update(dt) {
     return;
   }
 
-  // Per-frog countdown timer (30s = 60 half-seconds)
+  // Exact 1981 ROM per-frog countdown timer (60 steps × 32 frames = 32.0s; low-time alert at 10 ticks = 5.33s)
   frogTime = Math.max(0, frogTime - dt);
-  if (frogTime <= 7.0 && frogTime > 0) {
-    const sec = Math.ceil(frogTime);
-    if (sec < lastWarnSec) { lastWarnSec = sec; sfxTick(); }
+  if (frogTime <= FROG_LOW_TIME && frogTime > 0) {
+    const tick = Math.ceil(frogTime / FROG_TICK_SEC);
+    if (tick < lastWarnTick) { lastWarnTick = tick; sfxTick(); }
   }
   if (frogTime <= 0) return killFrog('timeout');
 
@@ -1940,7 +1982,8 @@ function update(dt) {
       frogRow = hopEndRow;
       if (frogRow > maxRowReached && frogRow <= 11) {
         maxRowReached = frogRow;
-        addScore(10);
+        // Exact 1981 ROM (scoreFrogRowProgress 0x1FEF: CP $80; RET Z): median bank (row 6) pays 0 pts!
+        if (frogRow !== 6) addScore(10);
       }
       if (frogRow === 12) return checkHomeLanding();
     } else {
@@ -1963,9 +2006,10 @@ function update(dt) {
     }
   }
 
-  // 2. Median Snake collision (row 6)
+  // 2. Median Snake collision (row 6) — exact 1981 ROM (0x2B67): ONLY the snake's head is lethal!
   if (curRow === 6 && medianSnake.active && !hopping) {
-    if (Math.abs(frogX - medianSnake.x) < 0.72) return killFrog('snake');
+    const headX = medianSnake.x + medianSnake.dir * 0.14;
+    if (Math.abs(frogX - headX) < 0.42) return killFrog('snake');
   }
 
   // 3. River support & aquatic hazards (rows 7..11)
@@ -1982,7 +2026,7 @@ function update(dt) {
             carryVx = lane.dir * lane.speed;
             break;
           }
-        } else if (item.kind === 'log') {
+        } else if (item.kind === 'log' || (item.kind === 'croc' && !item.crocActive)) {
           if (Math.abs(frogX - item.x) < item.len * 0.5 + 0.12) {
             supported = true;
             carryVx = lane.dir * lane.speed;
@@ -2006,8 +2050,8 @@ function update(dt) {
     frogX += carryVx * dt;
     if (frogX < -6.85 || frogX > 6.85) return killFrog('offscreen');
 
-    // Pick up Lady Frog on row 9!
-    if (frogRow === 9 && ladyFrog.active && ladyFrog.hostLog) {
+    // Pick up Lady Frog on Row 8 (exact 1981 ROM: Y = 0x60, 2nd river row)!
+    if (frogRow === 8 && ladyFrog.active && ladyFrog.hostLog) {
       const lx = ladyFrog.hostLog.x + ladyFrog.relX;
       if (Math.abs(frogX - lx) < 0.78) {
         ladyFrog.active = false;
@@ -2015,15 +2059,15 @@ function update(dt) {
         carryingLady = true;
         frogCarriedLady.visible = true;
         sfxBonus();
-        burst(frogX, 0.5, ROW_TO_Z(9), PALETTE.magenta, 20, 5.5, 0.5, 3.5);
+        burst(frogX, 0.5, ROW_TO_Z(8), PALETTE.magenta, 20, 5.5, 0.5, 3.5);
         showBanner('LADY FROG!', 'BRING HER HOME FOR +200', 1.2);
       }
     }
 
-    // Log Snake hazard (row 9)
+    // Log Snake hazard (row 9) — exact 1981 ROM: ONLY the snake's head is lethal!
     if (frogRow === 9 && logSnake.active && logSnake.hostLog) {
-      const sx = logSnake.hostLog.x + logSnake.relX;
-      if (Math.abs(frogX - sx) < 0.68) return killFrog('snake');
+      const headX = logSnake.hostLog.x + logSnake.relX + logSnake.dir * 0.14;
+      if (Math.abs(frogX - headX) < 0.42) return killFrog('snake');
     }
 
     // River Otter hazard: snatches frogs standing on the trailing end of a log when popped up!
@@ -2078,11 +2122,13 @@ function draw(dt) {
       } else if (item.kind === 'log') {
         item.mesh.position.y = Math.sin(animTime * 2.6 + item.x * 0.7) * 0.025;
       } else if (item.kind === 'croc') {
-        const u = item.mesh.userData;
         item.mesh.position.y = Math.sin(animTime * 2.8 + item.x) * 0.02;
-        const targetAngle = item.jawOpen ? 0.56 : (item.jawPhase > 2.2 && item.jawPhase < 2.6 ? 0.14 : 0.02);
-        u.upperJawPivot.rotation.z = THREE.MathUtils.damp(u.upperJawPivot.rotation.z, targetAngle, 14, dt);
-        u.innerMouth.visible = u.upperJawPivot.rotation.z > 0.1;
+        if (item.crocActive) {
+          const u = item.crocMesh.userData;
+          const targetAngle = item.jawOpen ? 0.56 : (item.jawPhase > (54 / 60) && item.jawPhase < (64 / 60) ? 0.14 : 0.02);
+          u.upperJawPivot.rotation.z = THREE.MathUtils.damp(u.upperJawPivot.rotation.z, targetAngle, 14, dt);
+          u.innerMouth.visible = u.upperJawPivot.rotation.z > 0.1;
+        }
       }
     }
   }
@@ -2238,7 +2284,7 @@ function draw(dt) {
   }
   const frac = THREE.MathUtils.clamp(frogTime / FROG_TIME_MAX, 0, 1);
   $('timer-fill').style.transform = `scaleX(${frac.toFixed(4)})`;
-  const isLow = frogTime <= 7.0;
+  const isLow = frogTime <= FROG_LOW_TIME;
   if (isLow !== lastTimerLow) { lastTimerLow = isLow; $('timer-wrap').classList.toggle('low', isLow); }
   const vis = state === 'title' ? 'hidden' : 'visible';
   if (vis !== lastTimerVis) { lastTimerVis = vis; $('timer-wrap').style.visibility = vis; }
