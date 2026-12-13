@@ -1099,7 +1099,6 @@ let carryingLady = false;
 let deadTimer = 0, deathKind = '', levelClearTimer = 0;
 let bannerTimer = 0, scorePop = 0, animTime = 0;
 let lanes = [], laneByRow = [];  // 10 active lanes indexed by row for O(1) lookup
-let romSpeedIdx = 0, romSpeedTimer = 22 / 60; // exact 1981 ROM (0x1802): 10-step speed schedule, 22 frames/step
 let homeSlotCycle = 0;           // exact 1981 ROM 256-frame home-bay cycle (odd lv=Fly, even lv=Gator)
 let flyState = { active: false, bay: -1 };
 let homeGatorState = { active: false, bay: -1, phase: 'none' };
@@ -1110,7 +1109,7 @@ let ladyFrog = { active: false, hostLog: null, relX: 0, hopTimer: 1.0, facing: 1
 let otter = { active: false, row: 8, dir: 1, hostItem: null, tailOffset: -1.6, x: -9, phase: 'none', timer: 0, approachSpeed: 7.5 / 16, cooldown: 0.533 };
 let hudLivesCache = -1, hudLevelCache = -1, _booted = false;
 
-// Exact 1981 Konami Frogger ROM 10-step lane speed schedule (0x186B..0x18D8, 22 frames/step at 60Hz)
+// Exact 1981 Konami Frogger ROM per-level steady lane speed table (0x186B..0x18D8)
 // Lane order matches ROM indices: [row11, row10, row9, row8, row7, row5, row4, row3, row2, row1]
 const ROM_SPEED_FRAMES = [
   [0x13, 0x12, 0x11, 0x16, 0x12, 0x12, 0x13, 0x14, 0x15, 0x16],
@@ -1146,12 +1145,10 @@ function buildLevelLanes(lvl) {
   while (laneEntitiesGroup.children.length) laneEntitiesGroup.remove(laneEntitiesGroup.children[0]);
   lanes = [];
   laneByRow = [];
-  romSpeedIdx = 0;
-  romSpeedTimer = 22 / 60;
 
   const stage = (lvl - 1) % 5; // 0..4 exact ROM wrap (0x05FF)
   const st = ROM_STAGES[stage];
-  const initFrame = ROM_SPEED_FRAMES[0];
+  const initFrame = ROM_SPEED_FRAMES[(lvl - 1) % ROM_SPEED_FRAMES.length];
 
   // Road rows 1..5 (exact 1981 directions, vehicle types, 16-tile convoy gaps & ROM speed table)
   const roadSpecs = [
@@ -1716,20 +1713,8 @@ function checkHomeLanding() {
 }
 
 function updateLanes(dt) {
-  // Exact 1981 ROM (0x1802): step through the 10-frame lane speed schedule every 22 frames (0.367s)
-  romSpeedTimer -= dt;
-  if (romSpeedTimer <= 0) {
-    romSpeedTimer += 22 / 60;
-    romSpeedIdx = (romSpeedIdx + 1) % ROM_SPEED_FRAMES.length;
-  }
-  const speedFrame = ROM_SPEED_FRAMES[romSpeedIdx];
-
   for (const lane of lanes) {
     const halfSpan = lane.span / 2;
-    lane.speedByte = speedFrame[lane.speedCol];
-    const targetSpeed = romByteToTps(lane.speedByte);
-    // Crisp damping preserves exact ROM speed profile & Race Car surges at silky 60fps
-    lane.speed = THREE.MathUtils.damp(lane.speed, targetSpeed, 20, dt);
     const vx = lane.dir * lane.speed;
 
     for (let idx = 0; idx < lane.items.length; idx++) {
