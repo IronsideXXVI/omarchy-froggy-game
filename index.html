@@ -2351,17 +2351,6 @@ function draw(dt) {
     }
   }
 
-  // Bay guide: an empty bay's ring lights up while the frog on the top river row sits inside its
-  // entry window, standing in for the pixel-exact alignment the arcade's flat view shows by itself.
-  const aligned = state === 'playing' && frogGroup.visible && frogRow === 11 && !hopping ? bayUnderFrog() : -1;
-  for (let i = 0; i < 5; i++) {
-    const ring = homePadRings[i];
-    if (homesFilled[i]) ring.material.color.copy(C.green);
-    else if (i === aligned) ring.material.color.copy(C.yellow).lerp(C.fg, 0.5 + 0.5 * Math.sin(animTime * 16));
-    else ring.material.color.copy(C.cyan);
-    ring.scale.setScalar(THREE.MathUtils.damp(ring.scale.x, i === aligned ? 1.22 : 1, 14, dt));
-  }
-
   // Animate Bonus Fly
   if (flyState.active) {
     const bx = BAY_X[flyState.bay];
