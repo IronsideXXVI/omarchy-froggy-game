@@ -27,23 +27,23 @@ Every surface, character, vehicle, HUD element, and bloom setting adapts live to
 
 ![Froggy in Catppuccin Latte](preview/catppuccin-latte.png)
 
-## 1981 Arcade Features
+## Features
 
-- **Authentic 13-Row Playfield**: Start bank → 5 alternating highway lanes (yellow buggies, bulldozers, cyber sedans, fast F1 race cars, long semi-trucks) → center median → 5 river lanes (trio turtles, short logs, long logs, pair turtles, medium logs & crocodiles) → 5 lily-pad home bays.
+- **Classic 13-Row Playfield**: Start bank → 5 alternating highway lanes (yellow buggies, bulldozers, cyber sedans, fast F1 race cars, long semi-trucks) → center median → 5 river lanes (trio turtles, short logs, long logs, pair turtles, medium logs & crocodiles) → 5 lily-pad home bays.
 - **Full Hazard & Bonus Roster**:
-  - **Diving turtles**: one group per turtle lane dives on the ROM's fixed cycle (2.1s on the 3-turtle lane, 4.3s on the 2-turtle lane), looking just like its neighbours until it tucks in, sinks awash and vanishes
-  - **River crocodiles** (alternating log/croc on Levels 2–4, permanent on Level 5+; standable back, and a front 28px that always kills, whatever the jaws do) and **home-bay gators** on even levels
-  - **Snakes** (Level 3+, on the median or a long log, run on the ROM's own slot routine: the 8-bit `level×8 + 128` spawn roll, a log snake only when a long log sits at the left edge, the ROM bug that runs Levels 3–5 at double speed, two slots from Level 6, and only the 16px in front of the head bites)
-  - **River otters** (Level 3+) on all 5 river rows, run on the ROM's own routine: they appear at the left edge, swim 1px per 8 frames against the lane, and bite 4–20px ahead of them
-  - **Bonus Flies** (`+200`) in empty bays on odd levels and **Lady Frog** (`+200`) spawning every second Row 8 log wrap and riding her log until you take her — carry her home on your back!
-- **Exact 1981 Z80 ROM Engine**: `8`-frame (`0.133s`) arcade hop, the arcade's half-tile offset between the walking grid and the home bays (ride the river to line up with a bay: the ROM's 8-pixel entry window, `$75–$7C` for the centre bay), `16.0`-tile (`256px`) seamless wrap cylinder with exact uneven 5-stage convoy gaps (`0x226A–0x230E`), ROM lane speeds that step through the `0x186B` table every ~85s of play (rows 0–8, as the ROM runs them; level clears and deaths never change speed), all timed on the board's real `60.606Hz` clock, `+10` per new road/river row (`0` on median & home bay), `+50` home bay, `+10` per remaining tick on the 60-step (`32s`) countdown bar, `+1,000` level-clear bonus, a single uncapped extra frog at `20,000` points, 3 frogs with the 2 in reserve on the HUD, the ROM's death lengths (`79` frames drowning, `95` otherwise), and its level-clear (`335` frames) and new-frog (`45` frames) pauses.
+  - **Diving turtles**: one group per turtle lane dives on a crisp 40-frame cycle (submerged for 10 frames out of 40, safe while surfaced or resurfacing)
+  - **River crocodiles** (starting Level 2; two from Level 5+): standable back and closed-mouth head, with a lethal snapping mouth during open-jaw frames; **home-bay crocs** emerge on Level 2+ (safe until fully emerged)
+  - **Snakes** (Level 3+): patrol the center median and switch to riding the long log (`logB1`) on off-screen wraps
+  - **River otters** (Level 3+): swim right through open water gaps on log lanes and dive away on log contact
+  - **Bonus Flies** (`+200`) in empty home bays and **Lady Frog** (`+200`) hopping along the short log — carry her home on your back (`+400` combined!)
+- **Faithful `happyhopper.org` (`frogger.swf`) Mechanics**: Crisp 4-frame (`0.167s`) hops with zero post-hop lockout, forgiving `±14px` (`28px` wide) home-bay landing windows matching the 46px bay openings, level-based speed & traffic progression across Levels 1–6+ (constant speeds within every level), `50s` per-frog countdown with `TIME <t>` / `+200` / `+400` / `LEVEL UP` / `TIME OVER` arcade tags, `+10` per new row, `+50` home bay (`+10` row + `+40` bay), `+1,000` level clear, and an extra life every `10,000` points.
 - **Zero External Dependencies**: Single offline `index.html` using Game Vibes' local Three.js runtime (`../three.min.js`) and synthesized Web Audio arcade SFX.
 
 ## Controls
 
 | Key | Action |
 | --- | --- |
-| `↑ ↓ ← →` / `W A S D` | Hop one space / lane (no input buffering, as in the arcade: a press mid-hop is ignored) |
+| `↑ ↓ ← →` / `W A S D` | Hop one space / lane |
 | `Space` / `Enter` | Start / play again |
 | `Esc` / `P` | Pause / resume (or return to Game Vibes from title/game over) |
 | `Q` (while paused) | Return to Game Vibes |
