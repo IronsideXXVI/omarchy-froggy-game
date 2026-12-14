@@ -303,13 +303,19 @@ const BOARD_HALF_W = 7.0;              // 14 tiles wide (-7..+7)
 const BAY_X = [-6, -3, 0, 3, 6];       // 5 authentic home bays across the top bank
 const ROW_TO_Z = r => 6 - r;           // row 0 (start) -> z=+6, row 12 (homes) -> z=-6
 const HOP_TIME = 8 / 60;               // 1981 ROM, measured: 8 frames × 2px = one 16px hop (0.133s)
-const FROG_START_X = -0.5;             // 1981 ROM: frog starts at $80, half a tile left of the centre bay ($78)
+const FROG_START_X = 0.5;              // 1981 ROM: frog starts at $80, half a tile RIGHT of the centre bay ($78)
+// 1981 ROM x of a 16px sprite centred at game x: x grows to the right, $78 is the centre bay (x = 0).
+const romV = x => 16 * x + 120;
+const romPx = x => ((Math.round(romV(x)) % 256) + 256) % 256;
+const xOfRomV = v => wrapX((v - 120) / 16);
+const rand256 = () => Math.floor(random() * 256);
+const romOdds = () => (level * 8 + 128) & 255;   // ROM $2A7E / $2C23: 8-bit, so it wraps above level 15
 // 1981 ROM ($1CFF..$1D74): a bay opening is one tile wide and accepts the frog inside an 8px window
 // ($75..$7C for the centre bay, -0.25..+0.19 tiles). The land grid is half a tile off the bays, so the
 // river drift is what lines a frog up with a bay. The frog's position is rounded to the arcade's whole
-// pixel, so the window is [-4.5px, +3.5px) around the bay centre: exactly the ROM's 8 accepted pixels.
+// pixel, so the window is [-3.5px, +4.5px) around the bay centre: exactly the ROM's 8 accepted pixels.
 const BAY_OPENING = 1.0;
-const BAY_WINDOW_MIN = -4.5 / 16, BAY_WINDOW_MAX = 3.5 / 16;
+const BAY_WINDOW_MIN = -3.5 / 16, BAY_WINDOW_MAX = 4.5 / 16;
 const WRAP_SPAN = 16.0;                // exact 1981 ROM: 256px (16.0 tiles) hardware scroll cylinder
 const FROG_TICKS_MAX = 60;             // exact 1981 ROM: 60 timer steps (0x3C)
 const FROG_TICK_SEC = 32 / 60;         // exact 1981 ROM: 32 frames/step at 60Hz (32.0s total)
@@ -417,7 +423,7 @@ let frogGroup, frogBodyGroup, frogLegs = {}, frogCarriedLady;
 let splatMesh, splashRingMesh;
 let homeFrogMeshes = [], homePadRings = [];
 let flyMesh, flyWings = [], homeGatorMesh, homeGatorJaw;
-let medianSnakeMesh, medianSnakeSegs = [], logSnakeMesh, logSnakeSegs = [];
+let snakeMeshes = [], snakeSegs = [];
 let otterMesh, otterBodyGroup, otterTail, otterPaws = [], otterRipple, otterFoam;
 let ladyFrogMesh, ladyBodyGroup;
 let laneEntitiesGroup;
@@ -1096,16 +1102,22 @@ let frogTime = FROG_TIME_MAX, lastWarnTick = 99;
 let carryingLady = false;
 let frogSupport = null;          // the log, turtle group or croc the frog is riding
 let deadTimer = 0, deathKind = '', levelClearTimer = 0;
+let frogLock = 0;                // 1981 ROM: a new frog can't move yet (45 frames after a home, 30 after a level)
+let sinceHop = 99;               // 1981 ROM: a press 1..9 frames after the last hop began is dropped
+let deathDrift = 0;              // a drowning frog keeps drifting with its lane (1981 ROM)
 let bannerTimer = 0, scorePop = 0, animTime = 0;
 let lanes = [], laneByRow = [];  // 10 active lanes indexed by row for O(1) lookup
 let homeSlotCycle = 0;           // exact 1981 ROM 256-frame home-bay cycle (odd lv=Fly, even lv=Gator)
 let flyState = { active: false, bay: -1 };
 let homeGatorState = { active: false, bay: -1, phase: 'none' };
-let snakeSpawnTimer = 0.533;     // exact 1981 ROM (0x2A71): 0x20 frames (0.533s) / 256-frame (4.27s) retry
-let medianSnake = { active: false, x: -7, dir: 1, speed: 15 / 16 }; // exact 1981 ROM: 2px / 8 frames = 0.9375 t/s
-let logSnake = { active: false, hostLog: null, relX: 0, dir: 1, speed: 7.5 / 16 }; // exact 1981 ROM: 1px / 8 frames = 0.46875 t/s
+// 1981 ROM snakes ($2970..$2B82): two slots of the ROM's own state, run in its own pixel arithmetic.
+const newSnakeSlot = () => ({ active: false, kind: 'median', v: 0, dir: 0, moved: false, ix0: 0, ix1: 0, ix2: 0, spawnCount: 0, moveCount: 8 });
+let snakes = [newSnakeSlot(), newSnakeSlot()];
+let snakeBite = false;           // ROM $842C: a snake that has bitten stops until the next frog
+let romFrameAcc = 0;             // the snakes and the otter run once per arcade frame
 let ladyFrog = { active: false, hostLog: null, relX: 0, stepIdx: 1, dir: 1, waitTimer: 1.0, stepAcc: 0, hopping: false, facing: -Math.PI / 2, parity: false };
-let otter = { active: false, row: 8, dir: 1, hostItem: null, tailOffset: -1.6, x: -9, phase: 'none', timer: 0, approachSpeed: 7.5 / 16, cooldown: 0.533 };
+// 1981 ROM otter ($2B83..$2CE6): one slot of the ROM's own state.
+let otter = { active: false, row: 7, dir: 0, ix0: 0, ix1: 0, ix2: 0, moveCount: 8 };
 let hudLivesCache = -1, hudLevelCache = -1, _booted = false;
 
 // Exact 1981 Konami Frogger ROM speed progression table (0x1802..0x18D8)
@@ -1163,12 +1175,14 @@ const ROM_COLLISION_HALF = {
 
 // Exact 1981 Konami ROM Lady Frog deterministic walk table ($279F, centered on 3-tile Row 8 log)
 // Steps 8x0.125t across first half, pauses 60f (sentinel 1), steps 8x0.125t across second half, turns & pauses 60f (sentinel 0)
+// ROM $279F: 00 = end (turn and pause), 01 = centre pause; the other bytes are 2px steps along the log.
+const LADY_END = 'end', LADY_MID = 'mid';
 const LADY_WALK_TABLE = [
-  0,
+  LADY_END,
   1.000, 0.875, 0.750, 0.625, 0.500, 0.375, 0.250, 0.125,
-  1,
+  LADY_MID,
   0.000, -0.125, -0.250, -0.375, -0.500, -0.625, -0.750, -0.875,
-  0,
+  LADY_END,
 ];
 
 // Exact 1981 Konami Frogger ROM 5-stage lane table (0x226A..0x230E, wraps every 5 levels!)
@@ -1263,7 +1277,7 @@ function buildLevelLanes(lvl) {
           diveCounter: s.row === 7 ? 160 : 0,
           submerged: false, dipLevel: 0,
         });
-      } else if (s.hasCroc && i === 0) {
+      } else if (s.hasCroc && i === count - 1) {   // the ROM's lead object (offset 0 in its list)
         // Exact 1981 ROM (0x27EA..0x289B): Lv 2-4 alternates log <-> crocodile each wrap; Lv 5+ permanent crocodile!
         const makeSlot = () => {
           const holder = new THREE.Group();
@@ -1326,7 +1340,9 @@ function addScore(pts) {
   }
 }
 
-function spawnFrog() {
+function spawnFrog(lock = 0) {
+  frogLock = lock;
+  snakeBite = false;
   frogX = FROG_START_X;
   frogRow = 0;
   frogFacing = 0;
@@ -1351,7 +1367,11 @@ function spawnFrog() {
 function killFrog(kind) {
   if (deadTimer > 0 || levelClearTimer > 0) return;
   deathKind = kind;
-  deadTimer = 1.15;
+  // 1981 ROM, measured: drowning runs 5 phases of 16 frames (79), every other death 6 phases (95). The next
+  // frog can move on the frame the death ends.
+  deadTimer = (kind === 'water' ? 79 : 95) / 60;
+  deathDrift = kind === 'water' && laneByRow[frogRow] ? laneByRow[frogRow].dir * laneByRow[frogRow].speed : 0;
+  if (ladyFrog.active) { ladyFrog.active = false; ladyFrogMesh.visible = false; }
   hopping = false;
   carryingLady = false;
   frogCarriedLady.visible = false;
@@ -1549,17 +1569,14 @@ function build() {
   scene.add(homeGatorMesh);
 
   // Median Snake, Log Snake, and River Otter
-  const builtMSnake = createSnakeMesh();
-  medianSnakeMesh = builtMSnake.group;
-  medianSnakeSegs = builtMSnake.segs;
-  applyBoardClip(medianSnakeMesh);
-  scene.add(medianSnakeMesh);
-
-  const builtLSnake = createSnakeMesh();
-  logSnakeMesh = builtLSnake.group;
-  logSnakeSegs = builtLSnake.segs;
-  applyBoardClip(logSnakeMesh);
-  scene.add(logSnakeMesh);
+  for (let i = 0; i < 2; i++) {
+    const built = createSnakeMesh();
+    applyBoardClip(built.group);
+    built.group.visible = false;
+    scene.add(built.group);
+    snakeMeshes.push(built.group);
+    snakeSegs.push(built.segs);
+  }
 
   const builtOtter = createOtterMesh();
   otterMesh = builtOtter.group;
@@ -1645,14 +1662,10 @@ function setupLevel(lvl, announce = true) {
   flyMesh.visible = false;
   homeGatorState = { active: false, bay: -1, phase: 'none' };
   homeGatorMesh.visible = false;
-  snakeSpawnTimer = 32 / 60;
-  medianSnake = { active: false, x: -7.5, dir: 1, speed: 15 / 16 };
-  medianSnakeMesh.visible = false;
-  logSnake = { active: false, hostLog: null, relX: 0, dir: 1, speed: 7.5 / 16 };
-  logSnakeMesh.visible = false;
+  // Snakes carry over from level to level in the ROM; they reset only with a new game (reset()).
   ladyFrog = { active: false, hostLog: null, relX: 0, stepIdx: 1, dir: 1, waitTimer: 1.0, stepAcc: 0, hopping: false, facing: -Math.PI / 2, parity: false };
   ladyFrogMesh.visible = false;
-  otter = { active: false, row: 8, dir: 1, hostItem: null, tailOffset: -1.6, x: -9, phase: 'none', timer: 0, approachSpeed: 7.5 / 16, cooldown: 32 / 60 };
+  otter = { active: false, row: 7, dir: 0, ix0: 0, ix1: 0, ix2: 0, moveCount: 8 };
   otterMesh.visible = false;
 
   spawnFrog();
@@ -1669,6 +1682,9 @@ function reset() {
   speedEntry = 0;
   speedWrapFrames = 21;
   levelClearTimer = 0;
+  snakes = [newSnakeSlot(), newSnakeSlot()];
+  for (const m of snakeMeshes) m.visible = false;
+  romFrameAcc = 0;
   bannerTimer = 0;
   hudLivesCache = -1;
   hudLevelCache = -1;
@@ -1689,8 +1705,8 @@ function tryStartHop(dir) {
   // 1981 ROM ($1B8B, $1C41, $1CA0): no hop below the start bank, no sideways hop past the outer column
   // (x = ±6.5), wherever the river left the frog. x is never snapped back to the grid.
   if (dir === 'down' && frogRow === 0) return false;
-  if (dir === 'left' && frogX < -5.5 - 1e-6) return false;
-  if (dir === 'right' && frogX > 5.5 + 1e-6) return false;
+  if (dir === 'left' && Math.round(romV(frogX)) < 0x20) return false;    // $1CA9
+  if (dir === 'right' && Math.round(romV(frogX)) >= 0xe0) return false;  // $1C4A
 
   hopping = true;
   hopT = 0;
@@ -1750,7 +1766,7 @@ function checkHomeLanding() {
     addScore(1000);
     sfxLevelClear();
     showBanner(`LEVEL ${level} CLEAR!`, '+1,000 BONUS', 1.8);
-    levelClearTimer = 1.85;
+    levelClearTimer = 305 / 60;   // 1981 ROM, measured: the level changes 305 frames after the fifth frog lands
     frogGroup.visible = false;
   } else {
     if (extras.length) {
@@ -1760,7 +1776,7 @@ function checkHomeLanding() {
       sfxHome();
       showBanner('HOME!', `+${bonus} PTS`, 0.95);
     }
-    spawnFrog();
+    spawnFrog(45 / 60);   // 1981 ROM, measured: the next frog appears at once but can't move for 45 frames
   }
 }
 
@@ -1795,7 +1811,7 @@ function updateLanes(dt) {
       }
 
       // Exact 1981 ROM (0x26AD / 0x811C): Lady Frog spawns on every 2nd wrap of Row 8's lead log!
-      if (wrapped && lane.row === 8 && idx === 0 && !ladyFrog.active && !carryingLady) {
+      if (wrapped && lane.row === 8 && idx === lane.items.length - 1 && !ladyFrog.active && !carryingLady) {
         ladyFrog.parity = !ladyFrog.parity;
         if (ladyFrog.parity) {
           ladyFrog.hostLog = item;
@@ -1909,8 +1925,8 @@ function updateBonusAndPredators(dt) {
   // 8 crisp 60Hz steps (0.125t each = 1.0t hop), 60-frame (1.0s) center pause, 8 steps, 60-frame end turn.
   if (ladyFrog.active) {
     const log = ladyFrog.hostLog;
-    const lx = log ? wrapX(log.x + ladyFrog.relX) : 99;
-    if (!log || lx > 7.45) {
+    // 1981 ROM: she rides her log round the screen until she is picked up or the frog dies
+    if (!log) {
       ladyFrog.active = false;
       ladyFrogMesh.visible = false;
     } else {
@@ -1928,14 +1944,14 @@ function updateBonusAndPredators(dt) {
           ladyFrog.stepAcc -= 1;
           ladyFrog.stepIdx += ladyFrog.dir;
           const v = LADY_WALK_TABLE[ladyFrog.stepIdx];
-          if (v === 0) {
+          if (v === LADY_END) {
             // End sentinel ($00): reverse direction and pause 60 frames ($3C)
             ladyFrog.dir = -ladyFrog.dir;
             ladyFrog.waitTimer = 1.0;
             ladyFrog.hopping = false;
             ladyFrog.stepAcc = 0;
             break;
-          } else if (v === 1) {
+          } else if (v === LADY_MID) {
             // Center sentinel ($01): pause 60 frames ($3C)
             ladyFrog.waitTimer = 1.0;
             ladyFrog.hopping = false;
@@ -1951,165 +1967,190 @@ function updateBonusAndPredators(dt) {
     }
   }
 
-  // Exact 1981 ROM Snakes (0x2970..0x2B82):
-  //   Lv 3-5: max 1 active | Lv 6+: max 2 simultaneous
-  //   Density roll: PRNG <= level*8 + 128 | 75% log snake (0.47 t/s), 25% median snake (0.94 t/s)
-  //   Retire cooldown: 32 frames (0.533s) | Failed density roll retry: 256 frames (4.27s)
-  const longLane = laneByRow[9];
-  if (level >= 3) {
-    const maxSnakes = level >= 6 ? 2 : 1;
-    let activeSnakes = (medianSnake.active ? 1 : 0) + (logSnake.active ? 1 : 0);
+  // Snakes and the otter run on whole arcade frames, in the ROM's own 8-bit pixel arithmetic.
+  romFrameAcc += dt * 60;
+  while (romFrameAcc >= 1) {
+    romFrameAcc -= 1;
+    romPredatorFrame();
+  }
+  placePredators();
+}
 
-    if (medianSnake.active) {
-      medianSnake.x += medianSnake.dir * medianSnake.speed * dt;
-      if ((medianSnake.dir > 0 && medianSnake.x > 7.6) || (medianSnake.dir < 0 && medianSnake.x < -7.6)) {
-        medianSnake.active = false;
-        medianSnakeMesh.visible = false;
-        snakeSpawnTimer = 32 / 60;
-        activeSnakes--;
-      } else {
-        medianSnakeMesh.position.set(medianSnake.x, 0.06, ROW_TO_Z(6));
-        medianSnakeMesh.rotation.y = medianSnake.dir > 0 ? 0 : Math.PI;
-      }
+// A river lane's 1981 ROM scroll byte ($800C/$8010/$8014/$8018/$801C): the x of its lead object, which is the
+// game's last item. Measured in the emulator: the lead's support span ends 12px (row 7: 13px) left of it.
+const ROM_LANE_LEAD = { 11: 41.5, 10: 27, 9: 57.5, 8: 33.5, 7: 35.5 };
+function laneScroll(row, exact = false) {
+  const lane = laneByRow[row];
+  if (!lane || !lane.items.length) return 0;
+  const lead = lane.items[lane.items.length - 1];
+  const v = romV(lead.x) + ROM_LANE_LEAD[row];
+  return exact ? v : ((Math.floor(v) % 256) + 256) % 256;
+}
+function laneRomShape(row) {
+  const [count, gapTiles] = ROM_STAGES[(level - 1) % 5][row];
+  return { count, gapPx: Math.round(gapTiles * 16) };
+}
+function frogAtRestOn(row) {
+  return frogGroup.visible && deadTimer <= 0 && levelClearTimer <= 0 && !hopping && frogRow === row;
+}
+
+function romPredatorFrame() {
+  if (level < 3) return;
+  // $2970: below level 6 the ROM's `jr c` lands inside the next instruction, so slot 0 runs twice a frame
+  // (snakes twice as fast, timers twice as short) and slot 1 never runs. From level 6 each slot runs once.
+  if (level < 6) { snakeCall(snakes[0]); snakeCall(snakes[0]); }
+  else { snakeCall(snakes[0]); snakeCall(snakes[1]); }
+  otterFrame();
+}
+
+// One pass of the ROM's snake slot routine ($29B9): spawn, move, place/retire, bite.
+function snakeCall(sn) {
+  // $2A6A: spawn when the slot's counter runs out (256 calls after a failed roll, 32 after a snake leaves)
+  sn.spawnCount = (sn.spawnCount - 1) & 255;
+  if (sn.spawnCount === 0 && !sn.active && rand256() <= romOdds()) {
+    let onLog = false;
+    if ((rand256() & 3) !== 0) onLog = logSnakeSpawn(sn);   // 3 in 4 try a log; no log at the edge → median
+    if (!onLog) {
+      sn.kind = 'median';
+      if (rand256() & 1) { sn.dir = 0x80; sn.v = 0x00; } else { sn.dir = 0x00; sn.v = 0xf0; }
     }
+    sn.active = true;
+    sn.moved = false;
+    sn.moveCount = 8;
+  }
+  if (!sn.active) return;
 
-    if (logSnake.active && logSnake.hostLog) {
-      const sx = wrapX(logSnake.hostLog.x + logSnake.relX);
-      if (sx > 7.55) {
-        logSnake.active = false;
-        logSnakeMesh.visible = false;
-        snakeSpawnTimer = 32 / 60;
-        activeSnakes--;
-      } else {
-        const half = logSnake.hostLog.len / 2 - 0.7;
-        logSnake.relX += logSnake.dir * logSnake.speed * dt;
-        if (logSnake.relX > half) { logSnake.relX = half; logSnake.dir = -1; }
-        else if (logSnake.relX < -half) { logSnake.relX = -half; logSnake.dir = 1; }
-        logSnakeMesh.position.set(wrapX(logSnake.hostLog.x + logSnake.relX), 0.28, ROW_TO_Z(9));
-        logSnakeMesh.rotation.y = logSnake.dir > 0 ? 0 : Math.PI;
-      }
-    }
-
-    if (activeSnakes < maxSnakes) {
-      snakeSpawnTimer -= dt;
-      if (snakeSpawnTimer <= 0) {
-        const threshold = Math.min(255, level * 8 + 128);
-        if (Math.floor(random() * 256) <= threshold) {
-          // Exact 1981 ROM (0x2A89): 1-in-4 median snake, 3-in-4 log snake (falls back to open slot at Lv 6+)
-          const wantMedian = (Math.floor(random() * 4) === 0);
-          const spawnLog = (!wantMedian && !logSnake.active) || (wantMedian && medianSnake.active && !logSnake.active);
-          if (spawnLog && longLane && longLane.items.length) {
-            const candidate = longLane.items.find(it => it.x < -2.5) || longLane.items[0];
-            logSnake.hostLog = candidate;
-            logSnake.relX = 0;
-            logSnake.dir = 1;
-            logSnake.active = true;
-            logSnakeMesh.position.set(wrapX(candidate.x), 0.28, ROW_TO_Z(9));
-            logSnakeMesh.rotation.y = 0;
-            logSnakeMesh.visible = true;
-            snakeSpawnTimer = 32 / 60;
-          } else if (!medianSnake.active) {
-            medianSnake.dir = random() < 0.5 ? 1 : -1;
-            medianSnake.x = -medianSnake.dir * 7.1;
-            medianSnake.active = true;
-            medianSnakeMesh.position.set(medianSnake.x, 0.06, ROW_TO_Z(6));
-            medianSnakeMesh.rotation.y = medianSnake.dir > 0 ? 0 : Math.PI;
-            medianSnakeMesh.visible = true;
-            snakeSpawnTimer = 32 / 60;
-          } else {
-            snakeSpawnTimer = 32 / 60;
-          }
-        } else {
-          snakeSpawnTimer = 256 / 60; // exact 256-frame retry when density roll fails
+  // $29F9: one step every 8 calls; a snake that has bitten stays put
+  if (!snakeBite && --sn.moveCount === 0) {
+    sn.moveCount = 8;
+    sn.moved = true;
+    if (sn.kind === 'median') {
+      sn.v = (sn.v + (sn.dir ? 2 : -2)) & 255;
+    } else {
+      const S = laneScroll(9);
+      const v = (S - sn.ix2) & 255;
+      if (sn.dir === 0) {
+        const a = S - sn.ix0;
+        if (a >= 0) {                       // $2A23: no step while the scroll is below the window (it waits)
+          if (a >= v) sn.dir ^= 0x80;
+          else sn.ix2 = (sn.ix2 + 1) & 255;
         }
+      } else {
+        const a = (S - sn.ix1) & 255;
+        if (a < v) sn.dir ^= 0x80;
+        else sn.ix2 = (sn.ix2 - 1) & 255;
       }
     }
   }
 
-  // Exact 1981 ROM River Otter (0x2C13..0x2CE6, Level 3+):
-  //   Density roll: PRNG <= level*8 + 128, then 5/8 chance across ALL 5 river rows (logs & turtle groups!)
-  //   Approaches trailing end at 0.47 tiles/s (1px / 8 frames), pops up to snatch frogs on the edge, then dives!
-  if (level >= 3) {
-    if (otter.active) {
-      const host = otter.hostItem;
-      const trailX = host ? wrapX(host.x - otter.dir * (host.len / 2)) : 99;
-      if (!host || Math.abs(trailX) > 7.3) {
-        otter.active = false;
-        otter.phase = 'none';
-        otterMesh.visible = false;
-        otter.cooldown = 32 / 60;
-      } else {
-        if (otter.phase === 'emerge') {
-          otter.timer -= dt;
-          otter.tailOffset = Math.max(0.34, otter.tailOffset - otter.approachSpeed * 0.6 * dt);
-          if (otter.timer <= 0) otter.phase = 'approach';
-        } else if (otter.phase === 'approach') {
-          otter.tailOffset -= otter.approachSpeed * dt;
-          if (otter.tailOffset <= 0.34) {
-            otter.tailOffset = 0.34;
-            otter.phase = 'popup';
-            otter.timer = 1.05;
-          }
-        } else if (otter.phase === 'popup') {
-          otter.timer -= dt;
-          if (otter.timer <= 0) {
-            otter.phase = 'dive';
-            otter.timer = 0.48;
-            burst(otter.x, 0.12, ROW_TO_Z(otter.row), PALETTE.cyan, 10, 3.2, 0.4, 2.2);
-          }
-        } else if (otter.phase === 'dive') {
-          otter.timer -= dt;
-          otter.tailOffset -= 0.75 * dt; // slips cleanly under the platform tail as it dives
-          if (otter.timer <= 0) {
-            otter.active = false;
-            otter.phase = 'none';
-            otterMesh.visible = false;
-            otter.cooldown = 32 / 60;
-          }
-        }
-        otter.x = wrapX(host.x - otter.dir * (host.len / 2 + otter.tailOffset));
-        otterMesh.position.set(otter.x, 0, ROW_TO_Z(otter.row));
-        otterMesh.rotation.y = otter.dir > 0 ? 0 : Math.PI; // faces toward the platform's trailing edge
-      }
-    } else {
-      otter.cooldown -= dt;
-      if (otter.cooldown <= 0) {
-        const threshold = Math.min(255, level * 8 + 128);
-        const densityPass = Math.floor(random() * 256) <= threshold;
-        const variant = Math.floor(random() * 8); // exact 0x2C30: 0..4 valid across all 5 river rows!
-        if (densityPass && variant < 5) {
-          const r = 7 + variant; // rows 7, 8, 9, 10, 11
-          const lane = laneByRow[r];
-          const choices = [];
-          if (lane) {
-            for (const it of lane.items) {
-              if (it.kind === 'croc' && it.crocActive) continue;
-              const trailX = wrapX(it.x - lane.dir * (it.len / 2));
-              if (trailX > -4.6 && trailX < 4.6) choices.push(it);
-            }
-          }
-          if (choices.length) {
-            const pick = choices[Math.floor(random() * choices.length)];
-            otter.row = r;
-            otter.dir = lane.dir;
-            otter.hostItem = pick;
-            otter.tailOffset = Math.min(1.5, Math.max(0.75, lane.gapTiles * 0.55));
-            otter.x = wrapX(pick.x - otter.dir * (pick.len / 2 + otter.tailOffset));
-            otter.phase = 'emerge';
-            otter.timer = 0.35;
-            otter.active = true;
-            otterMesh.position.set(otter.x, 0, ROW_TO_Z(otter.row));
-            otterMesh.rotation.y = otter.dir > 0 ? 0 : Math.PI;
-            otterMesh.visible = true;
-            burst(otter.x, 0.12, ROW_TO_Z(otter.row), PALETTE.cyan, 8, 2.6, 0.35, 1.8);
-          } else {
-            otter.cooldown = 32 / 60;
-          }
-        } else {
-          otter.cooldown = 32 / 60;
-        }
+  // $2AF3: the head reaches the far edge of the 256px loop → it leaves
+  const v = snakeV(sn);
+  if (sn.moved && (sn.dir ? v === 0x00 : v === 0xf0)) {
+    sn.active = false;
+    sn.spawnCount = 0x20;
+    return;
+  }
+
+  // $2B58: only the 16px in front of the head bite, on the frog's exact row
+  if (frogAtRestOn(sn.kind === 'median' ? 6 : 9)) {
+    const a = (v + (sn.dir ? 16 : 0)) & 255;
+    const fv = romPx(frogX);
+    if (a >= fv && a - fv < 16) { snakeBite = true; killFrog('snake'); }
+  }
+}
+function snakeV(sn) { return sn.kind === 'median' ? sn.v : (laneScroll(9) - sn.ix2) & 255; }
+
+// $2A8D: a log snake needs a row-9 log under the left screen edge; it walks a 64px window of that log.
+function logSnakeSpawn(sn) {
+  const { count, gapPx } = laneRomShape(9);
+  const S = laneScroll(9);
+  let a = S - 0x10;
+  if (a < 0) return false;
+  for (let i = 0; i < count; i++) {
+    if (a - 0x40 < 0) {
+      sn.kind = 'log';
+      sn.ix2 = S;
+      sn.ix1 = (S - a) & 255;
+      sn.ix0 = (sn.ix1 + 0x40) & 255;
+      sn.dir = 0x80;
+      return true;
+    }
+    a -= 0x40;
+    a -= gapPx + 0x24;
+    if (a < 0) return false;
+  }
+  return false;
+}
+
+// The otter ($2B83): tries every frame; it appears at the left edge of a river row, swims 1px per 8 frames
+// against the lane's scroll, and leaves when it passes the far end of its window.
+function otterFrame() {
+  if (!otter.active && rand256() <= romOdds()) {
+    const r = rand256() & 7;
+    if (r < 5) {
+      const row = 11 - r;
+      rand256();                                         // $2C3F: drawn and not used
+      const e = [0x50, 0x30, 0x70, 0x40, 0x40][r];       // $2CE6
+      const { count, gapPx } = laneRomShape(row);
+      const c = (gapPx - 0x10) & 255;
+      const S = laneScroll(row);
+      let a = S - e;
+      if (a >= 0) {
+        for (let i = 0; i < count - 1 && a >= c; i++) a -= c;
+        otter.row = row;
+        otter.ix2 = S;
+        otter.ix1 = (S - a) & 255;
+        otter.ix0 = (otter.ix1 + c) & 255;
+        otter.dir = (rand256() & 1) ? 0x00 : 0x80;
+        otter.moveCount = 8;
+        otter.active = true;
       }
     }
+  }
+  if (!otter.active) return;
+
+  // $2BAB: one step every 8 frames; past the window it leaves (but not while the frog is dying)
+  if (--otter.moveCount === 0) {
+    otter.moveCount = 8;
+    const S = laneScroll(otter.row);
+    const v = (S - otter.ix2) & 255;
+    let leave;
+    if (otter.dir) { leave = ((S - otter.ix0) & 255) >= v; if (!leave) otter.ix2 = (otter.ix2 + 1) & 255; }
+    else { leave = ((S - otter.ix1) & 255) < v; if (!leave) otter.ix2 = (otter.ix2 - 1) & 255; }
+    if (leave && deadTimer <= 0) { otter.active = false; return; }
+  }
+
+  // $2CA8: it bites a frog on its exact row 4..20px ahead of it
+  if (frogAtRestOn(otter.row)) {
+    const v = (laneScroll(otter.row) - otter.ix2) & 255;
+    const a = otter.dir ? (v - 4) & 255 : (v + 0x14) & 255;
+    const fv = romPx(frogX);
+    if (a >= fv && a - fv < 16) killFrog('otter');
+  }
+}
+
+// Visual placement only: the logic above runs in whole pixels, the meshes ride the lanes smoothly.
+function placePredators() {
+  for (let i = 0; i < 2; i++) {
+    const sn = snakes[i], mesh = snakeMeshes[i];
+    mesh.visible = sn.active;
+    if (!sn.active) continue;
+    const right = sn.dir !== 0 ? 1 : -1;               // dir $80 moves to larger x
+    let x;
+    if (sn.kind === 'median') {
+      const glide = snakeBite ? 0 : (8 - sn.moveCount) / 8 * 2 * (sn.dir ? 1 : -1);
+      x = xOfRomV(sn.v + glide);
+    } else {
+      x = xOfRomV(laneScroll(9, true) - sn.ix2);
+    }
+    mesh.position.set(x - right * 0.14, sn.kind === 'median' ? 0.06 : 0.28, ROW_TO_Z(sn.kind === 'median' ? 6 : 9));
+    mesh.rotation.y = right > 0 ? 0 : Math.PI;
+  }
+  otterMesh.visible = otter.active;
+  if (otter.active) {
+    const right = otter.dir ? -1 : 1;                    // dir $80 swims to smaller x
+    otterMesh.position.set(xOfRomV(laneScroll(otter.row, true) - otter.ix2), 0, ROW_TO_Z(otter.row));
+    otterMesh.rotation.y = right > 0 ? 0 : Math.PI;
   }
 }
 
@@ -2119,13 +2160,17 @@ function update(dt) {
 
   if (levelClearTimer > 0) {
     levelClearTimer -= dt;
-    if (levelClearTimer <= 0) setupLevel(level + 1, true);
+    if (levelClearTimer <= 0) { setupLevel(level + 1, true); frogLock = 30 / 60; }   // control 335 frames after the landing
     return;
   }
 
   if (deadTimer > 0) {
     deadTimer -= dt;
-    if (deadTimer <= 0) {
+    if (deathDrift) {   // the drowning frog drifts on with the current
+      frogX += deathDrift * dt;
+      splashRingMesh.position.x = THREE.MathUtils.clamp(frogX, -6.7, 6.7);
+    }
+    if (deadTimer <= 1e-9) {
       lives--;
       if (lives <= 0) {
         return endRound(false, {
@@ -2146,9 +2191,11 @@ function update(dt) {
   }
   if (frogTime <= 0) return killFrog('timeout');
 
-  // 1981 ROM: the stick is read only while the frog is still; a press during a hop is lost, as in the arcade
+  // 1981 ROM: no input buffering. A press during a hop, or 1..9 frames after a hop began, is dropped.
+  sinceHop += dt;
+  if (frogLock > 0) frogLock -= dt;
   const pressedDir = wasPressed('up') ? 'up' : wasPressed('down') ? 'down' : wasPressed('left') ? 'left' : wasPressed('right') ? 'right' : null;
-  if (pressedDir && !hopping) tryStartHop(pressedDir);
+  if (pressedDir && !hopping && frogLock <= 0 && sinceHop >= 10 / 60 - 1e-9 && tryStartHop(pressedDir)) sinceHop = 0;
 
   // Advance hop arc
   if (hopping) {
@@ -2194,11 +2241,8 @@ function update(dt) {
     }
   }
 
-  // 2. Median Snake collision (row 6) — exact 1981 ROM (0x2B67): ONLY the snake's 16px head is lethal!
-  if (curRow === 6 && medianSnake.active && !hopping) {
-    const headX = medianSnake.x + medianSnake.dir * 0.14;
-    if (Math.abs(frogX - headX) < 0.48) return killFrog('snake');
-  }
+  // 2. Lady Frog pickup (1981 ROM $26D0): frog y in $5A..$67 (row 8, also mid-hop) and within 4px of her
+  checkLadyPickup();
 
   // 3. River support & aquatic hazards (rows 7..11) using exact 1981 ROM support widths ($1212..$1238)
   if (!hopping && frogRow >= 7 && frogRow <= 11) {
@@ -2235,9 +2279,10 @@ function update(dt) {
               carryVx = lane.dir * lane.speed;
               break;
             }
-          } else if (rel > -1.55 && rel < 1.48) {
-            // Exact 1981 ROM ($28BB..$2905): Crocodile head/snout is ALWAYS lethal and snaps jaws open on bite!
-            if (rel > 0.42) {
+          } else if (Math.abs(rel) < safeHalf) {
+            // 1981 ROM, measured: the croc stands on the log's 60px span; its front 28px (forward of +2px
+            // from the centre) always kills, whatever the jaws are doing.
+            if (rel * lane.dir >= 2 / 16) {
               item.jawOpen = true;
               item.jawPhase = 64 / 60;
               return killFrog('gator');
@@ -2253,37 +2298,32 @@ function update(dt) {
 
     if (!supported) return killFrog('water');
 
-    // Drift with the log/turtle/croc (exact 1981 ROM $160C..$1618: offscreen death outside $08..$E7 = ±6.94t)
+    // Drift with the log/turtle/croc (1981 ROM $160C..$1618: carried below $08 or to $E7 and beyond is death)
     frogX += carryVx * dt;
-    if (frogX < -6.94 || frogX > 6.94) return killFrog('offscreen');
+    const fv = Math.round(romV(frogX));
+    if (fv < 0x08 || fv >= 0xe7) return killFrog('offscreen');
 
-    // Pick up Lady Frog on Row 8 (exact 1981 ROM: Y = 0x60, 2nd river row)!
-    if (frogRow === 8 && ladyFrog.active && ladyFrog.hostLog) {
-      const lx = wrapX(ladyFrog.hostLog.x + ladyFrog.relX);
-      if (Math.abs(frogX - lx) < 0.78) {
-        ladyFrog.active = false;
-        ladyFrogMesh.visible = false;
-        carryingLady = true;
-        frogCarriedLady.visible = true;
-        sfxBonus();
-        burst(frogX, 0.5, ROW_TO_Z(8), PALETTE.magenta, 20, 5.5, 0.5, 3.5);
-        showBanner('LADY FROG!', 'BRING HER HOME FOR +200', 1.2);
-      }
-    }
-
-    // Log Snake hazard (row 9) — exact 1981 ROM (0x2B67): ONLY the snake's 16px head is lethal!
-    if (frogRow === 9 && logSnake.active && logSnake.hostLog) {
-      const headX = wrapX(logSnake.hostLog.x + logSnake.relX) + logSnake.dir * 0.14;
-      if (Math.abs(frogX - headX) < 0.48) return killFrog('snake');
-    }
-
-    // River Otter hazard: snatches frogs standing on the trailing end of a platform when popped up!
-    if (otter.active && frogRow === otter.row && (otter.phase === 'popup' || otter.phase === 'approach')) {
-      const reach = otter.phase === 'popup' ? 0.92 : 0.68;
-      if (Math.abs(wrapDelta(frogX - otter.x)) < reach) return killFrog('otter');
-    }
+    // (Snakes and the otter check the frog on their own ROM frames: see romPredatorFrame.)
   }
 
+}
+
+// 1981 ROM $26D0: the frog takes Lady Frog when its y is within $5A..$67 (row 8, also partway through a
+// hop) and its x is within 4px of hers.
+function checkLadyPickup() {
+  if (!ladyFrog.active || !ladyFrog.hostLog || carryingLady) return;
+  const rowPos = hopping ? THREE.MathUtils.lerp(hopStartRow, hopEndRow, hopT) : frogRow;
+  const y = Math.round(0xe0 - 16 * rowPos);
+  if (y < 0x5a || y > 0x67) return;
+  const lx = wrapX(ladyFrog.hostLog.x + ladyFrog.relX);
+  if (Math.abs(Math.round(16 * wrapDelta(frogX - lx))) > 4) return;
+  ladyFrog.active = false;
+  ladyFrogMesh.visible = false;
+  carryingLady = true;
+  frogCarriedLady.visible = true;
+  sfxBonus();
+  burst(frogX, 0.5, ROW_TO_Z(8), PALETTE.magenta, 20, 5.5, 0.5, 3.5);
+  showBanner('LADY FROG!', 'BRING HER HOME FOR +200', 1.2);
 }
 
 function animateSnake(segs, phaseOffset) {
@@ -2364,33 +2404,18 @@ function draw(dt) {
   }
 
   // Animate Snakes (sinusoidal slither)
-  if (medianSnake.active) animateSnake(medianSnakeSegs, 0);
-  if (logSnake.active) animateSnake(logSnakeSegs, 2.1);
+  for (let i = 0; i < 2; i++) if (snakes[i].active) animateSnake(snakeSegs[i], i * 2.1);
 
-  // Animate Otter swimming posture, log-tail pop-up lunge, dive, wagging tail & crisp water wake
+  // Animate the otter: the ROM's otter only ever swims (no surfacing or diving phases)
   if (otter.active) {
-    let targetY = 0.04, targetPitch = 0;
-    if (otter.phase === 'emerge') {
-      const p = 1 - THREE.MathUtils.clamp(otter.timer / 0.35, 0, 1);
-      targetY = THREE.MathUtils.lerp(-0.42, 0.04, p);
-      targetPitch = THREE.MathUtils.lerp(0.45, 0.06, p);
-    } else if (otter.phase === 'approach') {
-      targetY = 0.04 + Math.sin(animTime * 10) * 0.035;
-      targetPitch = 0.05 + Math.sin(animTime * 10) * 0.06;
-    } else if (otter.phase === 'popup') {
-      targetY = 0.20 + Math.sin(animTime * 12) * 0.05;
-      targetPitch = 0.42 + Math.sin(animTime * 12) * 0.08;
-    } else if (otter.phase === 'dive') {
-      const p = 1 - THREE.MathUtils.clamp(otter.timer / 0.48, 0, 1);
-      targetY = THREE.MathUtils.lerp(0.14, -0.52, p);
-      targetPitch = THREE.MathUtils.lerp(0.1, -0.75, p);
-    }
+    const targetY = 0.04 + Math.sin(animTime * 10) * 0.035;
+    const targetPitch = 0.05 + Math.sin(animTime * 10) * 0.06;
     otterBodyGroup.position.y = THREE.MathUtils.damp(otterBodyGroup.position.y, targetY, 16, dt);
     otterBodyGroup.rotation.z = THREE.MathUtils.damp(otterBodyGroup.rotation.z, targetPitch, 14, dt);
     otterTail.rotation.y = Math.sin(animTime * 14) * 0.42;
-    const pawWave = otter.phase === 'popup' ? 0.55 + Math.sin(animTime * 16) * 0.25 : -0.55 + Math.sin(animTime * 11) * 0.25;
+    const pawWave = -0.55 + Math.sin(animTime * 11) * 0.25;
     otterPaws[0].rotation.z = pawWave;
-    otterPaws[1].rotation.z = -pawWave * 0.2 + (otter.phase === 'popup' ? 0.5 : -0.55);
+    otterPaws[1].rotation.z = -pawWave * 0.2 - 0.55;
 
     const w1 = (animTime * 1.9) % 1;
     const w2 = (animTime * 1.9 + 0.5) % 1;
@@ -2431,7 +2456,7 @@ function draw(dt) {
 
   // Animate death splash ring expanding
   if (splashRingMesh.visible) {
-    const t = 1 - Math.max(0, deadTimer / 1.15);
+    const t = 1 - Math.max(0, deadTimer / (deathKind === 'water' ? 79 / 60 : 95 / 60));
     splashRingMesh.scale.setScalar(1 + t * 2.6);
     splashRingMesh.material.opacity = Math.max(0, 1 - t);
   }
@@ -2485,8 +2510,8 @@ function draw(dt) {
   // Sync HUD lives, level, and GPU-composited timer bar
   if (lives !== hudLivesCache) {
     hudLivesCache = lives;
-    const maxIcons = Math.max(3, lives);
-    $('lives').innerHTML = Array.from({ length: maxIcons }, (_, i) => `<i${i >= lives ? ' class="off"' : ''}></i>`).join('');
+    // 1981 ROM: the HUD shows the frogs in reserve, not the one in play
+    $('lives').innerHTML = '<i></i>'.repeat(Math.max(0, lives - 1));
   }
   if (level !== hudLevelCache) {
     hudLevelCache = level;
