@@ -80,6 +80,7 @@
   <p id="over-detail"></p>
   <p id="over-best" class="key"></p>
   <p>Press <span class="key">Space</span> to play again</p>
+  <p class="leave dim">Press <span class="key">Esc</span> to go back to Game Vibes</p>
 </div></div>
 
 <div id="help" class="screen"><div>
@@ -409,6 +410,12 @@ function initSharedAssets() {
     barkMat, logEndMat, logTrimMat, logCylGeo, logCapGeo, logTrimGeo,
     turtleShellGeo, turtleRimGeo, turtleHeadGeo, turtleFlipperGeo,
     vMats,
+    keep: new Set([
+      wheelGeo, wheelMat, headlightMat, taillightMat, glassMat, lightBoxGeo,
+      barkMat, logEndMat, logTrimMat, logCylGeo, logCapGeo, logTrimGeo,
+      turtleShellGeo, turtleRimGeo, turtleHeadGeo, turtleFlipperGeo,
+      ...Object.values(vMats),
+    ]),
   };
 }
 
@@ -481,6 +488,7 @@ function sfxLevelClear() { playNotes([[523, 0.08], [659, 0.08], [784, 0.08], [65
 function sfxStart() { playNotes([[392, 0.07], [523, 0.07], [659, 0.07], [784, 0.13]], 'square', 0.08); }
 function sfxTick() { sound(880, 0.04, 'square', 760, 0.055); }
 function sfxExtraLife() { playNotes([[587, 0.06], [740, 0.06], [880, 0.06], [1175, 0.09], [1480, 0.2]], 'triangle', 0.12); }
+function sfxGameOver() { playNotes([[392, 0.12], [349, 0.12], [330, 0.12], [262, 0.32]], 'sawtooth', 0.09); }
 
 // Procedural CanvasTextures (theme-colored, crisp at any resolution)
 function makeRoadTexture() {
@@ -1283,15 +1291,38 @@ function createSwfObject(name, kind, x, y, extra = {}) {
   return o;
 }
 
+function disposeSwfMesh(root) {
+  const keep = SHARED?.keep;
+  const seen = new Set();
+  root.traverse(obj => {
+    if (obj.geometry && !keep?.has(obj.geometry) && !seen.has(obj.geometry)) {
+      seen.add(obj.geometry);
+      obj.geometry.dispose();
+    }
+    const mats = Array.isArray(obj.material) ? obj.material : (obj.material ? [obj.material] : []);
+    for (const m of mats) {
+      if (!keep?.has(m) && !seen.has(m)) {
+        seen.add(m);
+        m.dispose();
+      }
+    }
+  });
+}
+
 function removeSwfObject(name) {
   const o = objs[name];
   if (!o) return;
   laneEntitiesGroup.remove(o.mesh);
+  disposeSwfMesh(o.mesh);
   delete objs[name];
 }
 
 function clearAllSwfObjects() {
-  while (laneEntitiesGroup.children.length) laneEntitiesGroup.remove(laneEntitiesGroup.children[0]);
+  while (laneEntitiesGroup.children.length) {
+    const child = laneEntitiesGroup.children[0];
+    laneEntitiesGroup.remove(child);
+    disposeSwfMesh(child);
+  }
   objs = {};
 }
 
@@ -1418,17 +1449,29 @@ function newTimer() {
   timer.visible = true;
 }
 
+function finishGameOver() {
+  hideBanner();
+  endRound(false, {
+    title: 'GAME OVER',
+    detail: `Reached Level ${level} · Final Score ${formatScore(score)}`,
+  });
+}
+
 function newFrog() {
-  newTimer();
   if (lives < 1) {
     gameOver = true;
+    frog.dead = false;
+    frog.dieFrames = 0;
     frog.visible = false;
     frogGroup.visible = false;
     splatMesh.visible = false;
     splashRingMesh.visible = false;
+    timer.visible = false;
+    sfxGameOver();
     showBanner('GAME OVER', 53, 'warn');
     return;
   }
+  newTimer();
   frog.row = 12;
   frog.maxRow = 12;
   frog.col = 7;
@@ -2207,10 +2250,7 @@ function stepSwfTick() {
     if (msgFrames <= 0) {
       hideBanner();
       if (gameOver) {
-        return endRound(false, {
-          title: 'GAME OVER',
-          detail: `Reached Level ${level} · Final Score ${formatScore(score)}`,
-        });
+        return finishGameOver();
       }
       if (newLevel) {
         applyLevelFrame(level);
@@ -2403,6 +2443,10 @@ function updateIntervals(dt) {
 }
 
 function update(dt) {
+  if (gameOver && (wasPressed('action') || wasClicked(0))) {
+    finishGameOver();
+    return;
+  }
   handleDirectionInput();
   updateIntervals(dt);
 
@@ -2639,7 +2683,7 @@ function draw(dt) {
   $('timer-fill').style.transform = `scaleX(${frac.toFixed(4)})`;
   const isLow = timer.time <= TIMER_WARN;
   if (isLow !== lastTimerLow) { lastTimerLow = isLow; $('timer-wrap').classList.toggle('low', isLow); }
-  const vis = state === 'title' ? 'hidden' : 'visible';
+  const vis = (state === 'title' || state === 'over' || state === 'won') ? 'hidden' : 'visible';
   if (vis !== lastTimerVis) { lastTimerVis = vis; $('timer-wrap').style.visibility = vis; }
 }
 
@@ -2725,6 +2769,8 @@ function frame(time) {
 // #debug exposes the game's state to the console, for checking rules by hand.
 if (launchParam('debug') !== null) {
   window.froggy = {
+    get state() { return state; },
+    get gameOver() { return gameOver; },
     get level() { return level; },
     get lives() { return lives; },
     get score() { return score; },
