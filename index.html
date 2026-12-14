@@ -27,10 +27,6 @@
   #timer-fill { height: 100%; width: 100%; border-radius: 6px; background: var(--green); transform-origin: left center; will-change: transform; transition: background 0.15s; }
   #timer-wrap.low #timer-fill { background: var(--red); }
   #timer-wrap.low #timer-label { color: var(--red); }
-  #banner { position: fixed; top: 18%; left: 0; right: 0; text-align: center; pointer-events: none; opacity: 0; transition: opacity 0.25s; z-index: 3; }
-  #banner.show { opacity: 1; }
-  #banner h2 { margin: 0; font-size: 46px; letter-spacing: 8px; color: var(--accent); text-shadow: 0 0 24px color-mix(in srgb, var(--accent) 70%, transparent), 0 2px 0 var(--background); }
-  #banner p { margin: 6px 0 0; font-size: 19px; color: var(--yellow); text-shadow: 0 2px 0 var(--background); }
   .screen { position: fixed; inset: 0; display: none; place-items: center; text-align: center; pointer-events: none; background: color-mix(in srgb, var(--background) 45%, transparent); z-index: 5; }
   .screen.show { display: grid; }
   .screen > div { padding: 28px 44px; border-radius: 14px; background: color-mix(in srgb, var(--background) 88%, transparent); border: 1px solid color-mix(in srgb, var(--foreground) 14%, transparent); max-width: min(92vw, 640px); }
@@ -56,7 +52,6 @@
   <span id="timer-label">TIME</span>
   <div id="timer-track"><div id="timer-fill"></div></div>
 </div>
-<div id="banner"><h2 id="banner-title"></h2><p id="banner-sub"></p></div>
 
 <div id="title" class="screen show"><div>
   <h1>FROGGY</h1>
@@ -1105,7 +1100,7 @@ let deadTimer = 0, deathKind = '', levelClearTimer = 0;
 let frogLock = 0;                // 1981 ROM: a new frog can't move yet (45 frames after a home, 30 after a level)
 let sinceHop = 99;               // 1981 ROM: a press 1..9 frames after the last hop began is dropped
 let deathDrift = 0;              // a drowning frog keeps drifting with its lane (1981 ROM)
-let bannerTimer = 0, scorePop = 0, animTime = 0;
+let scorePop = 0, animTime = 0;
 let lanes = [], laneByRow = [];  // 10 active lanes indexed by row for O(1) lookup
 let homeSlotCycle = 0;           // exact 1981 ROM 256-frame home-bay cycle (odd lv=Fly, even lv=Gator)
 let flyState = { active: false, bay: -1 };
@@ -1321,13 +1316,6 @@ function buildLevelLanes(lvl) {
   }
 }
 
-function showBanner(title, sub = '', dur = 1.6) {
-  $('banner-title').textContent = title;
-  $('banner-sub').textContent = sub;
-  $('banner').classList.add('show');
-  bannerTimer = dur;
-}
-
 function addScore(pts) {
   score += pts;
   scorePop = 1;
@@ -1336,7 +1324,6 @@ function addScore(pts) {
     extraLifeAwarded = true;
     lives++;
     sfxExtraLife();
-    showBanner('EXTRA LIFE!', '+1 FROGGY', 1.8);
   }
 }
 
@@ -1647,7 +1634,7 @@ function resized() {
   composer?.setSize(innerWidth, innerHeight);
 }
 
-function setupLevel(lvl, announce = true) {
+function setupLevel(lvl) {
   level = lvl;
   homesFilled = [false, false, false, false, false];
   for (let i = 0; i < 5; i++) {
@@ -1669,9 +1656,6 @@ function setupLevel(lvl, announce = true) {
   otterMesh.visible = false;
 
   spawnFrog();
-  // The ROM never speeds lanes up per level (speed follows play time), so say what really changes.
-  const news = { 1: 'FILL ALL FIVE HOME BAYS', 2: 'CROCODILES IN THE RIVER', 3: 'SNAKES & OTTERS JOIN IN', 5: 'THE CROCODILE STAYS', 6: 'TWO SNAKES AT ONCE' };
-  if (announce) showBanner(`LEVEL ${level}`, news[level] ?? 'BUSIER LANES', 1.6);
 }
 
 function reset() {
@@ -1685,11 +1669,9 @@ function reset() {
   snakes = [newSnakeSlot(), newSnakeSlot()];
   for (const m of snakeMeshes) m.visible = false;
   romFrameAcc = 0;
-  bannerTimer = 0;
   hudLivesCache = -1;
   hudLevelCache = -1;
-  $('banner').classList.remove('show');
-  setupLevel(1, _booted);
+  setupLevel(1);
   if (_booted) sfxStart();
   _booted = true;
 }
@@ -1743,19 +1725,19 @@ function checkHomeLanding() {
   let bonus = 50;
   const timeBonus = Math.max(0, Math.floor(frogTime / FROG_TICK_SEC)) * 10;
   bonus += timeBonus;
-  const extras = [];
+  let bonusTaken = false;
 
   if (flyState.active && flyState.bay === hitBay) {
     bonus += 200;
     flyState.active = false;
     flyMesh.visible = false;
-    extras.push('FLY +200');
+    bonusTaken = true;
   }
   if (carryingLady) {
     bonus += 200;
     carryingLady = false;
     frogCarriedLady.visible = false;
-    extras.push('LADY FROG +200');
+    bonusTaken = true;
   }
 
   addScore(bonus);
@@ -1765,17 +1747,11 @@ function checkHomeLanding() {
   if (homesFilled.every(Boolean)) {
     addScore(1000);
     sfxLevelClear();
-    showBanner(`LEVEL ${level} CLEAR!`, '+1,000 BONUS', 1.8);
     levelClearTimer = 305 / 60;   // 1981 ROM, measured: the level changes 305 frames after the fifth frog lands
     frogGroup.visible = false;
   } else {
-    if (extras.length) {
-      sfxBonus();
-      showBanner(`+${bonus}`, extras.join(' · '), 1.15);
-    } else {
-      sfxHome();
-      showBanner('HOME!', `+${bonus} PTS`, 0.95);
-    }
+    if (bonusTaken) sfxBonus();
+    else sfxHome();
     spawnFrog(45 / 60);   // 1981 ROM, measured: the next frog appears at once but can't move for 45 frames
   }
 }
@@ -2160,7 +2136,7 @@ function update(dt) {
 
   if (levelClearTimer > 0) {
     levelClearTimer -= dt;
-    if (levelClearTimer <= 0) { setupLevel(level + 1, true); frogLock = 30 / 60; }   // control 335 frames after the landing
+    if (levelClearTimer <= 0) { setupLevel(level + 1); frogLock = 30 / 60; }   // control 335 frames after the landing
     return;
   }
 
@@ -2323,7 +2299,6 @@ function checkLadyPickup() {
   frogCarriedLady.visible = true;
   sfxBonus();
   burst(frogX, 0.5, ROW_TO_Z(8), PALETTE.magenta, 20, 5.5, 0.5, 3.5);
-  showBanner('LADY FROG!', 'BRING HER HOME FOR +200', 1.2);
 }
 
 function animateSnake(segs, phaseOffset) {
@@ -2492,12 +2467,7 @@ function draw(dt) {
     camera.position.z = THREE.MathUtils.damp(camera.position.z, targetCamZ, 5, dt);
   }
 
-  // Banner timeout & score pop (avoid per-frame DOM writes when idle)
-  if (state !== 'playing') { bannerTimer = 0; $('banner').classList.remove('show'); }
-  else if (bannerTimer > 0) {
-    bannerTimer -= dt;
-    if (bannerTimer <= 0) $('banner').classList.remove('show');
-  }
+  // Score pop (avoid per-frame DOM writes when idle)
   if (scorePop > 0) {
     scorePop = Math.max(0, scorePop - dt * 5);
     $('score').style.transform = `scale(${(1 + scorePop * 0.25).toFixed(3)})`;
