@@ -302,7 +302,12 @@ const TAU = Math.PI * 2;
 const BOARD_HALF_W = 7.0;              // 14 tiles wide (-7..+7)
 const BAY_X = [-6, -3, 0, 3, 6];       // 5 authentic home bays across the top bank
 const ROW_TO_Z = r => 6 - r;           // row 0 (start) -> z=+6, row 12 (homes) -> z=-6
-const HOP_TIME = 9 / 60;               // exact 1981 ROM (0x1C07): 9 frames (0.15s) per hop at 60Hz
+const HOP_TIME = 8 / 60;               // 1981 ROM, measured: 8 frames × 2px = one 16px hop (0.133s)
+const FROG_START_X = -0.5;             // 1981 ROM: frog starts at $80, half a tile left of the centre bay ($78)
+// 1981 ROM ($1CFF..$1D74): a bay accepts the frog only inside an 8px window, $75..$7C for the centre bay,
+// i.e. -0.25..+0.1875 tiles from the bay centre. The land grid is half a tile off the bays, so the river
+// drift is what lines a frog up with a bay: walking straight up never fits.
+const BAY_WINDOW_MIN = -0.25, BAY_WINDOW_MAX = 0.1875;
 const WRAP_SPAN = 16.0;                // exact 1981 ROM: 256px (16.0 tiles) hardware scroll cylinder
 const FROG_TICKS_MAX = 60;             // exact 1981 ROM: 60 timer steps (0x3C)
 const FROG_TICK_SEC = 32 / 60;         // exact 1981 ROM: 32 frames/step at 60Hz (32.0s total)
@@ -801,15 +806,16 @@ function createTurtleGroupMesh(count, canDive) {
   const g = new THREE.Group();
   const { turtleShellGeo, turtleRimGeo, turtleHeadGeo, turtleFlipperGeo, turtleRingGeo } = SHARED;
   const shellMat = new THREE.MeshStandardMaterial({
-    color: PALETTE.red, emissive: PALETTE.red, emissiveIntensity: DARK ? 0.22 : 0.05, roughness: 0.42, transparent: canDive, opacity: 1, clippingPlanes: BOARD_CLIP,
+    color: PALETTE.red, emissive: PALETTE.red, emissiveIntensity: DARK ? 0.22 : 0.05, roughness: 0.42, clippingPlanes: BOARD_CLIP,
   });
   const skinMat = new THREE.MeshStandardMaterial({
-    color: PALETTE.orange, emissive: PALETTE.yellow, emissiveIntensity: DARK ? 0.14 : 0.04, roughness: 0.5, transparent: canDive, opacity: 1, clippingPlanes: BOARD_CLIP,
+    color: PALETTE.orange, emissive: PALETTE.yellow, emissiveIntensity: DARK ? 0.14 : 0.04, roughness: 0.5, clippingPlanes: BOARD_CLIP,
   });
   const rimMat = new THREE.MeshStandardMaterial({
-    color: PALETTE.yellow, emissive: PALETTE.yellow, emissiveIntensity: DARK ? 0.28 : 0.06, roughness: 0.38, transparent: canDive, opacity: 1, clippingPlanes: BOARD_CLIP,
+    color: PALETTE.yellow, emissive: PALETTE.yellow, emissiveIntensity: DARK ? 0.28 : 0.06, roughness: 0.38, clippingPlanes: BOARD_CLIP,
   });
-  const ringMat = canDive ? new THREE.MeshBasicMaterial({ color: PALETTE.cyan, transparent: true, opacity: 0.0, side: THREE.DoubleSide, clippingPlanes: BOARD_CLIP }) : null;
+  // Divers are built exactly like the others: only the dive itself gives them away, as in the arcade.
+  const ringMat = canDive ? new THREE.MeshBasicMaterial({ color: WATER_LIGHT, transparent: true, opacity: 0, depthWrite: false, side: THREE.DoubleSide, clippingPlanes: BOARD_CLIP }) : null;
 
   const flippers = [];
   const rings = [];
@@ -838,7 +844,9 @@ function createTurtleGroupMesh(count, canDive) {
     if (canDive) {
       const ring = new THREE.Mesh(turtleRingGeo, ringMat);
       ring.position.y = 0.03;
-      t.add(ring);
+      ring.visible = false;
+      g.add(ring);
+      ring.position.x = t.position.x;
       rings.push(ring);
     }
     g.add(t);
@@ -1096,6 +1104,7 @@ let hopping = false, hopT = 0, hopStartX = 0, hopStartRow = 0, hopEndX = 0, hopE
 let queuedDir = null;
 let frogTime = FROG_TIME_MAX, lastWarnTick = 99;
 let carryingLady = false;
+let frogSupport = null;          // the log, turtle group or croc the frog is riding
 let deadTimer = 0, deathKind = '', levelClearTimer = 0;
 let bannerTimer = 0, scorePop = 0, animTime = 0;
 let lanes = [], laneByRow = [];  // 10 active lanes indexed by row for O(1) lookup
@@ -1105,12 +1114,14 @@ let homeGatorState = { active: false, bay: -1, phase: 'none' };
 let snakeSpawnTimer = 0.533;     // exact 1981 ROM (0x2A71): 0x20 frames (0.533s) / 256-frame (4.27s) retry
 let medianSnake = { active: false, x: -7, dir: 1, speed: 15 / 16 }; // exact 1981 ROM: 2px / 8 frames = 0.9375 t/s
 let logSnake = { active: false, hostLog: null, relX: 0, dir: 1, speed: 7.5 / 16 }; // exact 1981 ROM: 1px / 8 frames = 0.46875 t/s
-let ladyFrog = { active: false, hostLog: null, relX: 0, hopTimer: 1.0, facing: 1, parity: false };
+let ladyFrog = { active: false, hostLog: null, relX: 0, stepIdx: 1, dir: 1, waitTimer: 1.0, stepAcc: 0, hopping: false, facing: -Math.PI / 2, parity: false };
 let otter = { active: false, row: 8, dir: 1, hostItem: null, tailOffset: -1.6, x: -9, phase: 'none', timer: 0, approachSpeed: 7.5 / 16, cooldown: 0.533 };
 let hudLivesCache = -1, hudLevelCache = -1, _booted = false;
 
-// Exact 1981 Konami Frogger ROM per-level steady lane speed table (0x186B..0x18D8)
+// Exact 1981 Konami Frogger ROM speed progression table (0x1802..0x18D8)
 // Lane order matches ROM indices: [row11, row10, row9, row8, row7, row5, row4, row3, row2, row1]
+// $81B3 starts at 0 on New Game (persists across level clears!) and advances only when Row 1's lead buggy
+// completes wraps totalling 0x15 (21) frames at X==0 (~60-100s per shift) while no crocodile swap is active.
 const ROM_SPEED_FRAMES = [
   [0x13, 0x12, 0x11, 0x16, 0x12, 0x12, 0x13, 0x14, 0x15, 0x16],
   [0x12, 0x13, 0x12, 0x15, 0x01, 0x13, 0x02, 0x12, 0x13, 0x12],
@@ -1124,11 +1135,47 @@ const ROM_SPEED_FRAMES = [
   [0x13, 0x01, 0x12, 0x01, 0x13, 0x01, 0x02, 0x12, 0x13, 0x13],
 ];
 const ROW_TO_SPEED_COL = { 11: 0, 10: 1, 9: 2, 8: 3, 7: 4, 5: 5, 4: 6, 3: 7, 2: 8, 1: 9 };
+let speedTableIdx = 1;     // ROM $81B3: the NEXT table row to load (0..9, reset only on New Game at $0D59)
+let speedEntry = 0;        // the table row the lanes run at now
+let speedWrapFrames = 21;  // ROM $81B4 ($15 = 21 frames spent at Row 1 X==0 per shift)
 function romByteToTps(b) {
   const n = b & 0x0f;
   if (!n) return 0;
   return (b & 0x10) ? (60 / n) / 16 : (60 * n) / 16;
 }
+function applyRomSpeedRow(rowIdx, instant = false) {
+  const frame = ROM_SPEED_FRAMES[rowIdx % ROM_SPEED_FRAMES.length];
+  for (const lane of lanes) {
+    const b = frame[lane.speedCol];
+    lane.speedByte = b;
+    lane.targetSpeed = romByteToTps(b);
+    if (instant) lane.speed = lane.targetSpeed;
+  }
+}
+
+// Exact 1981 Konami ROM collision half-spans ($1212..$1268, pixel widths / 32 -> half-tiles)
+const ROM_COLLISION_HALF = {
+  1: 0x12 / 32,  // 18px = 1.125t lethal car span
+  2: 0x12 / 32,
+  3: 0x12 / 32,
+  4: 0x12 / 32,
+  5: 0x22 / 32,  // 34px = 2.125t lethal truck span
+  7: 0x2f / 32,  // 47px = 2.9375t safe 3-turtle span
+  8: 0x2c / 32,  // 44px = 2.750t safe 3-log span
+  9: 0x5c / 32,  // 92px = 5.750t safe 6-log span
+  10: 0x1f / 32, // 31px = 1.9375t safe 2-turtle span
+  11: 0x3c / 32, // 60px = 3.750t safe 4-log span
+};
+
+// Exact 1981 Konami ROM Lady Frog deterministic walk table ($279F, centered on 3-tile Row 8 log)
+// Steps 8x0.125t across first half, pauses 60f (sentinel 1), steps 8x0.125t across second half, turns & pauses 60f (sentinel 0)
+const LADY_WALK_TABLE = [
+  0,
+  1.000, 0.875, 0.750, 0.625, 0.500, 0.375, 0.250, 0.125,
+  1,
+  0.000, -0.125, -0.250, -0.375, -0.500, -0.625, -0.750, -0.875,
+  0,
+];
 
 // Exact 1981 Konami Frogger ROM 5-stage lane table (0x226A..0x230E, wraps every 5 levels!)
 // Each entry: [count, gapTiles (gapByte/64), objTiles (halfTiles*0.5)] around the 16.0-tile cylinder
@@ -1148,7 +1195,7 @@ function buildLevelLanes(lvl) {
 
   const stage = (lvl - 1) % 5; // 0..4 exact ROM wrap (0x05FF)
   const st = ROM_STAGES[stage];
-  const initFrame = ROM_SPEED_FRAMES[(lvl - 1) % ROM_SPEED_FRAMES.length];
+  const initFrame = ROM_SPEED_FRAMES[speedEntry];
 
   // Road rows 1..5 (exact 1981 directions, vehicle types, 16-tile convoy gaps & ROM speed table)
   const roadSpecs = [
@@ -1182,17 +1229,18 @@ function buildLevelLanes(lvl) {
       }
       items.push({ x, len: s.visLen, mesh, wrapMesh, kind: s.kind });
     }
-    const lane = { type: 'road', row: s.row, dir: s.dir, speedCol, speedByte: initByte, speed: initSpeed, span: WRAP_SPAN, gapTiles: gapT, items };
+    const lane = { type: 'road', row: s.row, dir: s.dir, speedCol, speedByte: initByte, speed: initSpeed, targetSpeed: initSpeed, span: WRAP_SPAN, gapTiles: gapT, items };
     lanes.push(lane);
     laneByRow[s.row] = lane;
   }
 
   // River rows 7..11 (exact 1981 Turtles LEFT, Logs/Crocs RIGHT, 16-tile convoy gaps & ROM speeds)
+  // Exact 1981 ROM ($2005..$2230, $01F8..$0230): ONLY ONE group dives on Row 7 and ONLY ONE on Row 10 at all levels!
   const riverSpecs = [
-    { row: 7,  dir: -1, kind: 'turtles', tCount: 3, visLen: 2.85, divers: lvl >= 3 ? Math.min(2, st[7][0] - 1) : 1 },
+    { row: 7,  dir: -1, kind: 'turtles', tCount: 3, visLen: 2.85, divers: 1 },
     { row: 8,  dir:  1, kind: 'log',                visLen: 2.85 },
     { row: 9,  dir:  1, kind: 'log',                visLen: 5.80 },
-    { row: 10, dir: -1, kind: 'turtles', tCount: 2, visLen: 1.95, divers: lvl >= 3 ? Math.min(2, st[10][0] - 1) : 1 },
+    { row: 10, dir: -1, kind: 'turtles', tCount: 2, visLen: 1.95, divers: 1 },
     { row: 11, dir:  1, kind: 'log',                visLen: 3.85, hasCroc: lvl >= 2, permCroc: lvl >= 5 },
   ];
 
@@ -1207,7 +1255,8 @@ function buildLevelLanes(lvl) {
     for (let i = 0; i < count; i++) {
       const x = wrapX(offset + i * pitch);
       if (s.kind === 'turtles') {
-        const canDive = i < s.divers;
+        // Exact ROM ($2111 / $21B2): the final group in the lane is the single diving group
+        const canDive = i === count - 1;
         const mesh = applyBoardClip(createTurtleGroupMesh(s.tCount, canDive));
         const wrapMesh = applyBoardClip(createTurtleGroupMesh(s.tCount, canDive));
         mesh.position.set(x, 0, ROW_TO_Z(s.row));
@@ -1216,8 +1265,8 @@ function buildLevelLanes(lvl) {
         laneEntitiesGroup.add(mesh, wrapMesh);
         items.push({
           x, len: s.visLen, mesh, wrapMesh, kind: 'turtles', canDive,
-          diveStep: Math.floor(random() * 14), // 14 ROM-paced dive frames: 0..7 surface, 8..9 dip, 10..11 submerged, 12..13 rise
-          diveTimer: 0,
+          // Exact ROM dive counter ($8110 for Row 10: +1/frame; $8111 for Row 7: +2/frame; 0..255 cycle)
+          diveCounter: s.row === 7 ? 160 : 0,
           submerged: false, dipLevel: 0,
         });
       } else if (s.hasCroc && i === 0) {
@@ -1258,7 +1307,7 @@ function buildLevelLanes(lvl) {
         items.push({ x, len: s.visLen, mesh, wrapMesh, kind: 'log' });
       }
     }
-    const lane = { type: 'river', row: s.row, dir: s.dir, speedCol, speedByte: initByte, speed: initSpeed, span: WRAP_SPAN, gapTiles: gapT, items };
+    const lane = { type: 'river', row: s.row, dir: s.dir, speedCol, speedByte: initByte, speed: initSpeed, targetSpeed: initSpeed, span: WRAP_SPAN, gapTiles: gapT, items };
     lanes.push(lane);
     laneByRow[s.row] = lane;
   }
@@ -1284,7 +1333,7 @@ function addScore(pts) {
 }
 
 function spawnFrog() {
-  frogX = 0;
+  frogX = FROG_START_X;
   frogRow = 0;
   frogFacing = 0;
   maxRowReached = 0;
@@ -1601,19 +1650,24 @@ function setupLevel(lvl, announce = true) {
   medianSnakeMesh.visible = false;
   logSnake = { active: false, hostLog: null, relX: 0, dir: 1, speed: 7.5 / 16 };
   logSnakeMesh.visible = false;
-  ladyFrog = { active: false, hostLog: null, relX: 0, hopTimer: 1.0, facing: 1, parity: false };
+  ladyFrog = { active: false, hostLog: null, relX: 0, stepIdx: 1, dir: 1, waitTimer: 1.0, stepAcc: 0, hopping: false, facing: -Math.PI / 2, parity: false };
   ladyFrogMesh.visible = false;
   otter = { active: false, row: 8, dir: 1, hostItem: null, tailOffset: -1.6, x: -9, phase: 'none', timer: 0, approachSpeed: 7.5 / 16, cooldown: 32 / 60 };
   otterMesh.visible = false;
 
   spawnFrog();
-  if (announce) showBanner(`LEVEL ${level}`, level === 1 ? 'FILL ALL FIVE HOME BAYS' : 'FASTER TRAFFIC · NEW HAZARDS', 1.6);
+  // The ROM never speeds lanes up per level (speed follows play time), so say what really changes.
+  const news = { 1: 'FILL ALL FIVE HOME BAYS', 2: 'CROCODILES IN THE RIVER', 3: 'SNAKES & OTTERS JOIN IN', 5: 'THE CROCODILE STAYS', 6: 'TWO SNAKES AT ONCE' };
+  if (announce) showBanner(`LEVEL ${level}`, news[level] ?? 'BUSIER LANES', 1.6);
 }
 
 function reset() {
   score = 0;
   lives = 3;
   extraLifeAwarded = false;
+  speedTableIdx = 1;   // the ROM loads row 0 on the first frame of a new game
+  speedEntry = 0;
+  speedWrapFrames = 21;
   levelClearTimer = 0;
   bannerTimer = 0;
   hudLivesCache = -1;
@@ -1632,16 +1686,11 @@ function tryStartHop(dir) {
   else if (dir === 'left') { targetX = frogX - 1; frogFacing = Math.PI / 2; }
   else if (dir === 'right') { targetX = frogX + 1; frogFacing = -Math.PI / 2; }
 
-  // Prevent hopping below row 0 or outside the side walls on land
+  // 1981 ROM ($1B8B, $1C41, $1CA0): no hop below the start bank, no sideways hop past the outer column
+  // (x = ±6.5), wherever the river left the frog. x is never snapped back to the grid.
   if (dir === 'down' && frogRow === 0) return false;
-  if (targetRow <= 6) {
-    if (targetX < -6.35 || targetX > 6.35) return false;
-    // Gently align to half-tile grid when stepping off river onto median
-    if (frogRow >= 7 && targetRow === 6) targetX = Math.round(targetX * 2) / 2;
-    targetX = THREE.MathUtils.clamp(targetX, -6.2, 6.2);
-  } else if (targetRow <= 11) {
-    if (targetX < -6.6 || targetX > 6.6) return false;
-  }
+  if (dir === 'left' && frogX < -5.5 - 1e-6) return false;
+  if (dir === 'right' && frogX > 5.5 + 1e-6) return false;
 
   hopping = true;
   hopT = 0;
@@ -1654,12 +1703,16 @@ function tryStartHop(dir) {
   return true;
 }
 
-function checkHomeLanding() {
-  // Find which bay the frog landed near
-  let hitBay = -1;
+function bayUnderFrog() {
   for (let i = 0; i < 5; i++) {
-    if (Math.abs(frogX - BAY_X[i]) < 0.78) { hitBay = i; break; }
+    const dx = frogX - BAY_X[i];
+    if (dx >= BAY_WINDOW_MIN - 1e-6 && dx <= BAY_WINDOW_MAX + 1e-6) return i;
   }
+  return -1;
+}
+
+function checkHomeLanding() {
+  const hitBay = bayUnderFrog();
   if (hitBay === -1) return killFrog('wall');
   if (homesFilled[hitBay]) return killFrog('wall');
   if (homeGatorState.active && homeGatorState.bay === hitBay && homeGatorState.phase === 'snap') {
@@ -1714,6 +1767,8 @@ function checkHomeLanding() {
 
 function updateLanes(dt) {
   for (const lane of lanes) {
+    // Smoothly ease any rare ~90s ROM speed-table transition so rows never visually jerk
+    lane.speed = THREE.MathUtils.damp(lane.speed, lane.targetSpeed, 4.5, dt);
     const halfSpan = lane.span / 2;
     const vx = lane.dir * lane.speed;
 
@@ -1725,14 +1780,34 @@ function updateLanes(dt) {
       else if (lane.dir < 0 && item.x < -halfSpan) { item.x += lane.span; wrapped = true; }
       item.mesh.position.x = item.x;
 
+      // Exact 1981 ROM ($1802..$183F): speed table advances only when Row 1 lead buggy ($815B) hits X==0
+      // for $15 (21) accumulated frames (~60-100s of play) while no crocodile swap is active!
+      if (wrapped && lane.row === 1 && idx === 0) {
+        const holdFrames = (lane.speedByte & 0x10) ? Math.max(1, lane.speedByte & 0x0f) : 1;
+        speedWrapFrames -= holdFrames;
+        if (speedWrapFrames <= 0) {
+          speedWrapFrames = 21;
+          // ROM $1814..$1840: load row $81B3, then advance it. Advancing to 10 wraps it to 0 and loads
+          // nothing, so row 9 is never used: rows run 0,1..8, 8 held one more period, then 0 again.
+          const row = speedTableIdx;
+          speedTableIdx++;
+          if (speedTableIdx === 10) speedTableIdx = 0;
+          else { speedEntry = row; applyRomSpeedRow(row, false); }
+        }
+      }
+
       // Exact 1981 ROM (0x26AD / 0x811C): Lady Frog spawns on every 2nd wrap of Row 8's lead log!
       if (wrapped && lane.row === 8 && idx === 0 && !ladyFrog.active && !carryingLady) {
         ladyFrog.parity = !ladyFrog.parity;
         if (ladyFrog.parity) {
           ladyFrog.hostLog = item;
-          ladyFrog.relX = 0;
-          ladyFrog.hopTimer = 1.0;
-          ladyFrog.facing = -Math.PI / 2;
+          ladyFrog.stepIdx = 1;
+          ladyFrog.dir = 1;
+          ladyFrog.relX = LADY_WALK_TABLE[1];
+          ladyFrog.waitTimer = 1.0; // exact 60 frames ($3C)
+          ladyFrog.stepAcc = 0;
+          ladyFrog.hopping = false;
+          ladyFrog.facing = Math.PI / 2;
           ladyFrog.active = true;
           ladyFrogMesh.visible = true;
         }
@@ -1746,25 +1821,26 @@ function updateLanes(dt) {
       }
 
       if (item.kind === 'turtles' && item.canDive) {
-        // Exact 1981 ROM (0x289C): dive cadence paced by (laneSpeedByte & 0x0F) * 8 frames per step!
-        const stepDur = Math.max(2, (lane.speedByte & 0x0f)) * 8 / 60;
-        item.diveTimer += dt;
-        if (item.diveTimer >= stepDur) {
-          item.diveTimer -= stepDur;
-          item.diveStep = (item.diveStep + 1) % 14;
-        }
-        const f = item.diveTimer / stepDur;
-        // 0..7 surface | 8..9 dipping warning | 10..11 submerged (deadly) | 12..13 rising
-        if (item.diveStep <= 7) {
-          item.submerged = false; item.dipLevel = 0;
-        } else if (item.diveStep <= 9) {
-          item.submerged = false;
-          item.dipLevel = Math.min(1, ((item.diveStep - 8) + f) / 2);
-        } else if (item.diveStep <= 11) {
-          item.submerged = true; item.dipLevel = 1;
+        // Exact 1981 ROM turtle dive counters ($2005..$2230):
+        //   Row 10 (2-turtles, $8110): +1/frame (256f = 4.27s); submerged $A0..$AF (16f = 0.27s)
+        //   Row  7 (3-turtles, $8111): +2/frame (128f = 2.13s); submerged $50..$5E ( 8f = 0.13s)
+        const rate = lane.row === 7 ? 120 : 60;
+        item.diveCounter = (item.diveCounter + dt * rate) % 256;
+        const c = item.diveCounter;
+        if (lane.row === 10) {
+          if (c < 0x50) { item.submerged = false; item.dipLevel = 0; }
+          else if (c < 0x80) { item.submerged = false; item.dipLevel = 0.45; }
+          else if (c < 0xa0) { item.submerged = false; item.dipLevel = 0.85; }
+          else if (c < 0xb0) { item.submerged = true;  item.dipLevel = 1.0; }
+          else if (c < 0xd0) { item.submerged = false; item.dipLevel = 0.85; }
+          else { item.submerged = false; item.dipLevel = 0.45; }
         } else {
-          item.submerged = false;
-          item.dipLevel = Math.max(0, 1 - ((item.diveStep - 12) + f) / 2);
+          if (c < 0x30) { item.submerged = false; item.dipLevel = 0.45; }
+          else if (c < 0x50) { item.submerged = false; item.dipLevel = 0.85; }
+          else if (c < 0x60) { item.submerged = true;  item.dipLevel = 1.0; }
+          else if (c < 0x70) { item.submerged = false; item.dipLevel = 0.85; }
+          else if (c < 0xa0) { item.submerged = false; item.dipLevel = 0.45; }
+          else { item.submerged = false; item.dipLevel = 0; }
         }
       } else if (item.kind === 'croc') {
         // Exact 1981 ROM (0x2891): Levels 2-4 alternate log <-> croc each wrap; Level 5+ permanent croc!
@@ -1831,7 +1907,8 @@ function updateBonusAndPredators(dt) {
     }
   }
 
-  // Exact 1981 ROM (0x26A6..0x27B2, Y = 0x60): Lady Frog rides Row 8 short log, hops every 60 frames (1.0s)!
+  // Exact 1981 ROM (0x26A6..0x27B2, table $279F): Lady Frog walks deterministically across Row 8's lead log!
+  // 8 crisp 60Hz steps (0.125t each = 1.0t hop), 60-frame (1.0s) center pause, 8 steps, 60-frame end turn.
   if (ladyFrog.active) {
     const log = ladyFrog.hostLog;
     const lx = log ? wrapX(log.x + ladyFrog.relX) : 99;
@@ -1839,15 +1916,37 @@ function updateBonusAndPredators(dt) {
       ladyFrog.active = false;
       ladyFrogMesh.visible = false;
     } else {
-      ladyFrog.hopTimer -= dt;
-      if (ladyFrog.hopTimer <= 0) {
-        ladyFrog.hopTimer = 1.0; // exact 60 frames (0x3C)
-        const half = log.len / 2 - 0.5;
-        let next = ladyFrog.relX + (random() < 0.5 ? 0.55 : -0.55);
-        if (next > half) next = ladyFrog.relX - 0.55;
-        if (next < -half) next = ladyFrog.relX + 0.55;
-        ladyFrog.facing = next > ladyFrog.relX ? -Math.PI / 2 : Math.PI / 2;
-        ladyFrog.relX = THREE.MathUtils.clamp(next, -half, half);
+      if (ladyFrog.waitTimer > 0) {
+        ladyFrog.hopping = false;
+        ladyFrog.waitTimer -= dt;
+        if (ladyFrog.waitTimer <= 0.5) {
+          // Exact $273D: updates facing halfway through the 60-frame pause
+          ladyFrog.facing = ladyFrog.dir > 0 ? Math.PI / 2 : -Math.PI / 2;
+        }
+      } else {
+        ladyFrog.hopping = true;
+        ladyFrog.stepAcc += dt * 60;
+        while (ladyFrog.stepAcc >= 1) {
+          ladyFrog.stepAcc -= 1;
+          ladyFrog.stepIdx += ladyFrog.dir;
+          const v = LADY_WALK_TABLE[ladyFrog.stepIdx];
+          if (v === 0) {
+            // End sentinel ($00): reverse direction and pause 60 frames ($3C)
+            ladyFrog.dir = -ladyFrog.dir;
+            ladyFrog.waitTimer = 1.0;
+            ladyFrog.hopping = false;
+            ladyFrog.stepAcc = 0;
+            break;
+          } else if (v === 1) {
+            // Center sentinel ($01): pause 60 frames ($3C)
+            ladyFrog.waitTimer = 1.0;
+            ladyFrog.hopping = false;
+            ladyFrog.stepAcc = 0;
+            break;
+          } else {
+            ladyFrog.relX = v;
+          }
+        }
       }
       ladyFrogMesh.position.set(wrapX(log.x + ladyFrog.relX), 0.28, ROW_TO_Z(8));
       ladyFrogMesh.rotation.y = ladyFrog.facing;
@@ -2087,42 +2186,47 @@ function update(dt) {
   // Current effective row for collisions
   const curRow = hopping ? (hopT < 0.5 ? hopStartRow : hopEndRow) : frogRow;
 
-  // 1. Road collisions (rows 1..5) using modular 16-tile wrap distance
+  // 1. Road collisions (rows 1..5) using exact 1981 ROM hitboxes ($1240..$1268: cars 18px=1.125t, trucks 34px=2.125t)
   if (curRow >= 1 && curRow <= 5) {
     const lane = laneByRow[curRow];
     if (lane) {
+      const halfHit = ROM_COLLISION_HALF[curRow];
       for (const v of lane.items) {
-        if (Math.abs(wrapDelta(frogX - v.x)) < v.len * 0.44 + 0.27) {
+        if (Math.abs(wrapDelta(frogX - v.x)) < halfHit) {
           return killFrog('road');
         }
       }
     }
   }
 
-  // 2. Median Snake collision (row 6) — exact 1981 ROM (0x2B67): ONLY the snake's head is lethal!
+  // 2. Median Snake collision (row 6) — exact 1981 ROM (0x2B67): ONLY the snake's 16px head is lethal!
   if (curRow === 6 && medianSnake.active && !hopping) {
     const headX = medianSnake.x + medianSnake.dir * 0.14;
-    if (Math.abs(frogX - headX) < 0.42) return killFrog('snake');
+    if (Math.abs(frogX - headX) < 0.48) return killFrog('snake');
   }
 
-  // 3. River support & aquatic hazards (rows 7..11) using modular 16-tile wrap distance
+  // 3. River support & aquatic hazards (rows 7..11) using exact 1981 ROM support widths ($1212..$1238)
   if (!hopping && frogRow >= 7 && frogRow <= 11) {
     const lane = laneByRow[frogRow];
     let supported = false;
     let carryVx = 0;
+    frogSupport = null;
 
     if (lane) {
+      const safeHalf = ROM_COLLISION_HALF[frogRow];
       for (const item of lane.items) {
         const rel = wrapDelta(frogX - item.x);
         if (item.kind === 'turtles') {
-          if (!item.submerged && Math.abs(rel) < item.len * 0.5 + 0.14) {
+          if (!item.submerged && Math.abs(rel) < safeHalf) {
             supported = true;
+            frogSupport = item;
             carryVx = lane.dir * lane.speed;
             break;
           }
         } else if (item.kind === 'log') {
-          if (Math.abs(rel) < item.len * 0.5 + 0.12) {
+          if (Math.abs(rel) < safeHalf) {
             supported = true;
+            frogSupport = item;
             carryVx = lane.dir * lane.speed;
             break;
           }
@@ -2130,14 +2234,21 @@ function update(dt) {
           const ridingWrap = Math.abs(frogX - item.x) > WRAP_SPAN * 0.5;
           const activeCroc = (ridingWrap && !item.permCroc) ? !item.crocActive : item.crocActive;
           if (!activeCroc) {
-            if (Math.abs(rel) < item.logLen * 0.5 + 0.12) {
+            if (Math.abs(rel) < safeHalf) {
               supported = true;
+            frogSupport = item;
               carryVx = lane.dir * lane.speed;
               break;
             }
           } else if (rel > -1.55 && rel < 1.48) {
-            if (rel > 0.42 && item.jawOpen) return killFrog('gator');
+            // Exact 1981 ROM ($28BB..$2905): Crocodile head/snout is ALWAYS lethal and snaps jaws open on bite!
+            if (rel > 0.42) {
+              item.jawOpen = true;
+              item.jawPhase = 64 / 60;
+              return killFrog('gator');
+            }
             supported = true;
+            frogSupport = item;
             carryVx = lane.dir * lane.speed;
             break;
           }
@@ -2147,9 +2258,9 @@ function update(dt) {
 
     if (!supported) return killFrog('water');
 
-    // Drift with the log/turtle/croc
+    // Drift with the log/turtle/croc (exact 1981 ROM $160C..$1618: offscreen death outside $08..$E7 = ±6.94t)
     frogX += carryVx * dt;
-    if (frogX < -6.85 || frogX > 6.85) return killFrog('offscreen');
+    if (frogX < -6.94 || frogX > 6.94) return killFrog('offscreen');
 
     // Pick up Lady Frog on Row 8 (exact 1981 ROM: Y = 0x60, 2nd river row)!
     if (frogRow === 8 && ladyFrog.active && ladyFrog.hostLog) {
@@ -2165,10 +2276,10 @@ function update(dt) {
       }
     }
 
-    // Log Snake hazard (row 9) — exact 1981 ROM: ONLY the snake's head is lethal!
+    // Log Snake hazard (row 9) — exact 1981 ROM (0x2B67): ONLY the snake's 16px head is lethal!
     if (frogRow === 9 && logSnake.active && logSnake.hostLog) {
       const headX = wrapX(logSnake.hostLog.x + logSnake.relX) + logSnake.dir * 0.14;
-      if (Math.abs(frogX - headX) < 0.42) return killFrog('snake');
+      if (Math.abs(frogX - headX) < 0.48) return killFrog('snake');
     }
 
     // River Otter hazard: snatches frogs standing on the trailing end of a platform when popped up!
@@ -2206,22 +2317,26 @@ function draw(dt) {
     if (lane.type !== 'river') continue;
     for (const item of lane.items) {
       if (item.kind === 'turtles') {
-        const yOff = item.submerged ? -0.34 : -item.dipLevel * 0.22 + Math.sin(animTime * 4 + item.x) * 0.025;
-        const alpha = item.submerged ? 0.22 : 1 - item.dipLevel * 0.3;
-        const warn = item.dipLevel > 0.05 && !item.submerged;
-        const rScale = warn ? 1 + 0.35 * ((animTime * 2.5) % 1) : 1;
+        // The arcade's dive frames: surfaced, shell only (limbs tucked), shell awash with a ripple, gone.
+        // The river surface hides whatever sinks below it, so no transparency is needed.
+        const target = item.submerged ? -0.48 : item.dipLevel > 0.6 ? -0.25 : item.dipLevel > 0.05 ? -0.13 : 0;
+        item.sink = THREE.MathUtils.damp(item.sink ?? 0, target, 16, dt);
+        const yOff = item.sink + (item.sink > -0.02 ? Math.sin(animTime * 4 + item.x) * 0.02 : 0);
+        const awash = item.dipLevel > 0.6 && !item.submerged;
         const syncTurtle = (mesh) => {
           if (!mesh) return;
           mesh.position.y = yOff;
           const u = mesh.userData;
           if (item.canDive) {
-            u.shellMat.opacity = alpha;
-            u.skinMat.opacity = alpha;
-            u.rimMat.opacity = alpha;
-            u.ringMat.opacity = warn ? 0.4 + 0.5 * Math.abs(Math.sin(animTime * 14)) : 0;
-            for (const r of u.rings) r.scale.setScalar(rScale);
+            u.ringMat.opacity = awash ? 0.55 + 0.25 * Math.sin(animTime * 7) : 0;
+            for (const r of u.rings) {
+              r.visible = awash;
+              r.position.y = 0.03 - yOff;   // the ripple stays on the surface while the shell sinks
+              r.scale.setScalar(1 + 0.18 * ((animTime * 2) % 1));
+            }
           }
-          for (const f of u.flippers) f.mesh.rotation.y = Math.sin(animTime * 9 + f.phase) * 0.35;
+          const paddle = item.dipLevel > 0.05 ? 0 : 0.35;   // limbs tuck in as the dive starts
+          for (const f of u.flippers) f.mesh.rotation.y = Math.sin(animTime * 9 + f.phase) * paddle;
         };
         syncTurtle(item.mesh);
         if (item.wrapMesh?.visible) syncTurtle(item.wrapMesh);
@@ -2244,6 +2359,16 @@ function draw(dt) {
         if (item.wrapMesh?.visible) syncCroc(item.wrapCrocMesh);
       }
     }
+  }
+
+  // Bay guide: an empty bay's ring lights up while the frog on the top river row sits inside its
+  // entry window, standing in for the pixel-exact alignment the arcade's flat view shows by itself.
+  const aligned = state === 'playing' && frogGroup.visible && frogRow === 11 && !hopping ? bayUnderFrog() : -1;
+  for (let i = 0; i < 5; i++) {
+    const mat = homePadRings[i].material;
+    if (homesFilled[i]) mat.color.copy(C.green);
+    else if (i === aligned) mat.color.copy(C.cyan).lerp(C.yellow, 0.55 + 0.45 * Math.sin(animTime * 18));
+    else mat.color.copy(C.cyan);
   }
 
   // Animate Bonus Fly
@@ -2305,15 +2430,17 @@ function draw(dt) {
     otterFoam.material.opacity = (1 - w2) * 0.65;
   }
 
-  // Animate Lady Frog idle bob
+  // Animate Lady Frog idle bob + crisp hop arc during deterministic 8-frame walks
   if (ladyFrog.active) {
-    ladyBodyGroup.position.y = Math.abs(Math.sin(animTime * 6)) * 0.12;
+    ladyBodyGroup.position.y = ladyFrog.hopping ? 0.24 : Math.abs(Math.sin(animTime * 6)) * 0.08;
   }
 
   // Animate Player Frog position, jump arc, leg kick, and squash-stretch
   if (frogGroup.visible) {
     const curZ = hopping ? THREE.MathUtils.lerp(ROW_TO_Z(hopStartRow), ROW_TO_Z(hopEndRow), hopT) : ROW_TO_Z(frogRow);
-    const baseY = (frogRow >= 7 && frogRow <= 11 && !hopping) ? 0.25 : 0.04;
+    const riding = frogRow >= 7 && frogRow <= 11 && !hopping;
+    const sinkWith = riding && frogSupport?.kind === 'turtles' ? Math.max(frogSupport.sink ?? 0, -0.3) * 0.8 : 0;
+    const baseY = riding ? 0.25 + sinkWith : 0.04;
     const arcY = hopping ? Math.sin(hopT * Math.PI) * 0.72 : Math.abs(Math.sin(animTime * 4.5)) * 0.03;
     frogGroup.position.set(frogX, baseY + arcY, curZ);
 
