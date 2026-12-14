@@ -390,7 +390,6 @@ function initSharedAssets() {
   const turtleRimGeo = new THREE.TorusGeometry(0.35, 0.055, 6, 12).rotateX(Math.PI / 2);
   const turtleHeadGeo = new THREE.SphereGeometry(0.14, 8, 6);
   const turtleFlipperGeo = new THREE.BoxGeometry(0.2, 0.05, 0.18);
-  const turtleRingGeo = new THREE.RingGeometry(0.36, 0.48, 16).rotateX(-Math.PI / 2);
 
   const vMats = {
     buggyBody: new THREE.MeshStandardMaterial({ color: PALETTE.yellow, emissive: PALETTE.yellow, emissiveIntensity: DARK ? 0.16 : 0.04, roughness: 0.38, clippingPlanes: BOARD_CLIP }),
@@ -409,7 +408,7 @@ function initSharedAssets() {
   SHARED = {
     wheelGeo, wheelMat, headlightMat, taillightMat, glassMat, lightBoxGeo,
     barkMat, logEndMat, logTrimMat, logCylGeo, logCapGeo, logTrimGeo,
-    turtleShellGeo, turtleRimGeo, turtleHeadGeo, turtleFlipperGeo, turtleRingGeo,
+    turtleShellGeo, turtleRimGeo, turtleHeadGeo, turtleFlipperGeo,
     vMats,
   };
 }
@@ -806,7 +805,7 @@ function createLogMesh(len) {
 // Sculpted 3D Turtle Group Builder (2 or 3 turtles swimming left, shared geometries)
 function createTurtleGroupMesh(count, canDive) {
   const g = new THREE.Group();
-  const { turtleShellGeo, turtleRimGeo, turtleHeadGeo, turtleFlipperGeo, turtleRingGeo } = SHARED;
+  const { turtleShellGeo, turtleRimGeo, turtleHeadGeo, turtleFlipperGeo } = SHARED;
   const shellMat = new THREE.MeshStandardMaterial({
     color: PALETTE.red, emissive: PALETTE.red, emissiveIntensity: DARK ? 0.22 : 0.05, roughness: 0.42, clippingPlanes: BOARD_CLIP,
   });
@@ -817,10 +816,8 @@ function createTurtleGroupMesh(count, canDive) {
     color: PALETTE.yellow, emissive: PALETTE.yellow, emissiveIntensity: DARK ? 0.28 : 0.06, roughness: 0.38, clippingPlanes: BOARD_CLIP,
   });
   // Divers are built exactly like the others: only the dive itself gives them away, as in the arcade.
-  const ringMat = canDive ? new THREE.MeshBasicMaterial({ color: WATER_LIGHT, transparent: true, opacity: 0, depthWrite: false, side: THREE.DoubleSide, clippingPlanes: BOARD_CLIP }) : null;
 
   const flippers = [];
-  const rings = [];
   for (let i = 0; i < count; i++) {
     const t = new THREE.Group();
     t.position.x = (i - (count - 1) / 2) * 0.96;
@@ -843,17 +840,9 @@ function createTurtleGroupMesh(count, canDive) {
       }
     }
     t.add(shell, rim, head);
-    if (canDive) {
-      const ring = new THREE.Mesh(turtleRingGeo, ringMat);
-      ring.position.y = 0.03;
-      ring.visible = false;
-      g.add(ring);
-      ring.position.x = t.position.x;
-      rings.push(ring);
-    }
     g.add(t);
   }
-  g.userData = { shellMat, skinMat, rimMat, ringMat, flippers, rings, canDive };
+  g.userData = { shellMat, skinMat, rimMat, flippers, canDive };
   return g;
 }
 
@@ -2327,24 +2316,15 @@ function draw(dt) {
     if (lane.type !== 'river') continue;
     for (const item of lane.items) {
       if (item.kind === 'turtles') {
-        // The arcade's dive frames: surfaced, shell only (limbs tucked), shell awash with a ripple, gone.
+        // The arcade's dive frames: surfaced, shell only (limbs tucked), shell awash, gone.
         // The river surface hides whatever sinks below it, so no transparency is needed.
         const target = item.submerged ? -0.48 : item.dipLevel > 0.6 ? -0.25 : item.dipLevel > 0.05 ? -0.13 : 0;
         item.sink = THREE.MathUtils.damp(item.sink ?? 0, target, 7, dt);
         const yOff = item.sink + (item.sink > -0.02 ? Math.sin(animTime * 4 + item.x) * 0.02 : 0);
-        const awash = item.dipLevel > 0.6 && !item.submerged;
         const syncTurtle = (mesh) => {
           if (!mesh) return;
           mesh.position.y = yOff;
           const u = mesh.userData;
-          if (item.canDive) {
-            u.ringMat.opacity = awash ? 0.55 + 0.25 * Math.sin(animTime * 7) : 0;
-            for (const r of u.rings) {
-              r.visible = awash;
-              r.position.y = 0.03 - yOff;   // the ripple stays on the surface while the shell sinks
-              r.scale.setScalar(1 + 0.18 * ((animTime * 2) % 1));
-            }
-          }
           const paddle = item.dipLevel > 0.05 ? 0 : 0.35;   // limbs tuck in as the dive starts
           for (const f of u.flippers) f.mesh.rotation.y = Math.sin(animTime * 9 + f.phase) * paddle;
         };
