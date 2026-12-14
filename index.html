@@ -306,10 +306,10 @@ const HOP_TIME = 8 / 60;               // 1981 ROM, measured: 8 frames × 2px = 
 const FROG_START_X = -0.5;             // 1981 ROM: frog starts at $80, half a tile left of the centre bay ($78)
 // 1981 ROM ($1CFF..$1D74): a bay opening is one tile wide and accepts the frog inside an 8px window
 // ($75..$7C for the centre bay, -0.25..+0.19 tiles). The land grid is half a tile off the bays, so the
-// river drift is what lines a frog up with a bay. Here any frog whose centre is inside the opening gets
-// in (±0.42, the pier edge being at ±0.5): in 3D a frog that looks inside the gap must not die.
+// river drift is what lines a frog up with a bay. The frog's position is rounded to the arcade's whole
+// pixel, so the window is [-4.5px, +3.5px) around the bay centre: exactly the ROM's 8 accepted pixels.
 const BAY_OPENING = 1.0;
-const BAY_WINDOW_MIN = -0.42, BAY_WINDOW_MAX = 0.42;
+const BAY_WINDOW_MIN = -4.5 / 16, BAY_WINDOW_MAX = 3.5 / 16;
 const WRAP_SPAN = 16.0;                // exact 1981 ROM: 256px (16.0 tiles) hardware scroll cylinder
 const FROG_TICKS_MAX = 60;             // exact 1981 ROM: 60 timer steps (0x3C)
 const FROG_TICK_SEC = 32 / 60;         // exact 1981 ROM: 32 frames/step at 60Hz (32.0s total)
@@ -1092,7 +1092,6 @@ let level = 1, lives = 3, extraLifeAwarded = false;
 let homesFilled = [false, false, false, false, false];
 let frogX = 0, frogRow = 0, frogFacing = 0, maxRowReached = 0;
 let hopping = false, hopT = 0, hopStartX = 0, hopStartRow = 0, hopEndX = 0, hopEndRow = 0;
-let queuedDir = null;
 let frogTime = FROG_TIME_MAX, lastWarnTick = 99;
 let carryingLady = false;
 let frogSupport = null;          // the log, turtle group or croc the frog is riding
@@ -1134,13 +1133,9 @@ function romByteToTps(b) {
   if (!n) return 0;
   return (b & 0x10) ? (60 / n) / 16 : (60 * n) / 16;
 }
-// Not in the ROM: the arcade changes lane speeds only on its play-time clock, never on a level clear,
-// so a new level could feel no faster. Each level here runs the ROM speeds 8% faster, up to +40%.
-function levelSpeedScale(lvl) {
-  return 1 + 0.08 * Math.min(lvl - 1, 5);
-}
+// 1981 ROM: a lane's speed is its table byte and nothing else. Level and deaths never change it.
 function laneSpeedOf(b) {
-  return romByteToTps(b) * levelSpeedScale(level);
+  return romByteToTps(b);
 }
 function applyRomSpeedRow(rowIdx, instant = false) {
   const frame = ROM_SPEED_FRAMES[rowIdx % ROM_SPEED_FRAMES.length];
@@ -1338,7 +1333,6 @@ function spawnFrog() {
   maxRowReached = 0;
   hopping = false;
   hopT = 0;
-  queuedDir = null;
   carryingLady = false;
   frogTime = FROG_TIME_MAX;
   lastWarnTick = 99;
@@ -1359,7 +1353,6 @@ function killFrog(kind) {
   deathKind = kind;
   deadTimer = 1.15;
   hopping = false;
-  queuedDir = null;
   carryingLady = false;
   frogCarriedLady.visible = false;
   frogGroup.visible = false;
@@ -1713,15 +1706,14 @@ function tryStartHop(dir) {
 function bayUnderFrog() {
   for (let i = 0; i < 5; i++) {
     const dx = frogX - BAY_X[i];
-    if (dx >= BAY_WINDOW_MIN - 1e-6 && dx <= BAY_WINDOW_MAX + 1e-6) return i;
+    if (dx >= BAY_WINDOW_MIN && dx < BAY_WINDOW_MAX) return i;
   }
   return -1;
 }
 
 function checkHomeLanding() {
   const hitBay = bayUnderFrog();
-  if (hitBay === -1) { showBanner('MISSED THE BAY', 'LINE UP ON THE TOP ROW · WATCH THE RING', 1.3); return killFrog('wall'); }
-  if (homesFilled[hitBay]) { showBanner('BAY TAKEN', 'PICK AN EMPTY BAY', 1.1); return killFrog('wall'); }
+  if (hitBay === -1 || homesFilled[hitBay]) return killFrog('wall');
   if (homeGatorState.active && homeGatorState.bay === hitBay && homeGatorState.phase === 'snap') {
     return killFrog('gator');
   }
@@ -1774,8 +1766,7 @@ function checkHomeLanding() {
 
 function updateLanes(dt) {
   for (const lane of lanes) {
-    // Smoothly ease any rare ~90s ROM speed-table transition so rows never visually jerk
-    lane.speed = THREE.MathUtils.damp(lane.speed, lane.targetSpeed, 4.5, dt);
+    lane.speed = lane.targetSpeed;   // 1981 ROM ($1838): a speed-table shift takes effect on the next frame
     const halfSpan = lane.span / 2;
     const vx = lane.dir * lane.speed;
 
@@ -2153,14 +2144,11 @@ function update(dt) {
     const tick = Math.ceil(frogTime / FROG_TICK_SEC);
     if (tick < lastWarnTick) { lastWarnTick = tick; sfxTick(); }
   }
-  if (frogTime <= 0) { showBanner('TIME UP', '', 1.0); return killFrog('timeout'); }
+  if (frogTime <= 0) return killFrog('timeout');
 
-  // Read discrete directional input (with 1-hop buffer during a hop)
+  // 1981 ROM: the stick is read only while the frog is still; a press during a hop is lost, as in the arcade
   const pressedDir = wasPressed('up') ? 'up' : wasPressed('down') ? 'down' : wasPressed('left') ? 'left' : wasPressed('right') ? 'right' : null;
-  if (pressedDir) {
-    if (!hopping) tryStartHop(pressedDir);
-    else if (hopT > 0.3) queuedDir = pressedDir;
-  }
+  if (pressedDir && !hopping) tryStartHop(pressedDir);
 
   // Advance hop arc
   if (hopping) {
@@ -2296,12 +2284,6 @@ function update(dt) {
     }
   }
 
-  // Only consume a buffered hop after the landing tile has passed all road/water/hazard checks
-  if (!hopping && queuedDir) {
-    const next = queuedDir;
-    queuedDir = null;
-    tryStartHop(next);
-  }
 }
 
 function animateSnake(segs, phaseOffset) {
@@ -2551,6 +2533,9 @@ for (const line of document.querySelectorAll('.leave')) line.hidden = history.le
 
 // The loop: keys → fixed-step simulation → draw → render. Game rules never run in draw.
 const STEP = 1 / 120;
+// Every game timing is written in arcade frames / 60. The 1981 board's video runs at
+// 18.432MHz / 3 / 384 / 264 = 60.606Hz, so the simulation clock runs that much faster than wall time.
+const ROM_CLOCK = (18432000 / 3 / 384 / 264) / 60;
 let _lastTime = null;
 
 // The simulation advances by exactly the time between two displayed frames (measured on the vsync
@@ -2580,7 +2565,7 @@ function frame(time) {
     const steps = Math.max(1, Math.ceil(dt / STEP - 1e-6));
     for (let i = 0; i < steps && state === 'playing'; i++) {
       _inStep = true;
-      update(dt / steps);
+      update(dt / steps * ROM_CLOCK);
       _inStep = false;
       _stepPressed.clear();
       _stepClicks.clear();
